@@ -2,9 +2,18 @@
 
 DarkAegis observes selected activity on one Linux host and produces local,
 rule-based security findings. The package contains the `darkaegis-agent`
-system service and its matching `dactl` command and terminal console. They
-communicate through a protected Unix socket. No account or activation is
-required to run them. This source release is for evaluation.
+system service and its matching `dactl` command and terminal console. They communicate through a protected
+Unix socket. This source release is for evaluation.
+
+**Personal, noncommercial use is free.** You can use both tools on your own
+devices for personal purposes without an account, subscription, or activation.
+
+**Business production use requires a paid DarkAegis endpoint license.**
+This applies when you use either tool to protect systems for your business,
+employer, or client, including on a personally owned device. An organization
+may evaluate the software for less than 32 consecutive calendar days under
+the evaluation license. [Personal Use Grant](PERSONAL-USE-GRANT.md) ·
+[Evaluation license](LICENSE.md)
 
 ## Build and install on Debian or Ubuntu
 
@@ -98,11 +107,8 @@ To stop the evaluation and uninstall both tools, run
 `sudo apt remove darkaegis-agent`. Local evidence under `/var/lib/darkaegis`
 is preserved for the administrator.
 
-## Source checks and use terms
+## Source checks and notices
 
 Run `cargo test --locked --workspace` for the userspace tests.
-The personal-use grant permits indefinite personal noncommercial use.
-The evaluation grant covers qualifying trials for less than 32 consecutive
-calendar days. Business production use requires a separate commercial license.
 Individual source files and bundled dependencies carry their applicable
-notices. [Personal Use Grant](PERSONAL-USE-GRANT.md) · [Evaluation license](LICENSE.md)
+notices.
