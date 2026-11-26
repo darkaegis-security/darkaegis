@@ -1,10 +1,14 @@
-# DarkAegis — Linux EDR agent for local threat detection
+# DarkAegis — privacy-first Linux EDR
 
-DarkAegis is a Linux endpoint detection and response (EDR) agent that analyzes selected activity on a single host and produces rule-based security findings. Use `dactl` to inspect alerts and their evidence from the command line or an interactive terminal console. Both connect to the `darkaegis-agent` system service through a protected Unix socket.
+DarkAegis is a Linux endpoint detection and response (EDR) tool written in Rust for administrators who want to investigate suspicious activity directly on a host. Its agent uses eBPF to observe process and network activity and can monitor changes to files such as cron configuration and systemd service units. You choose which collectors to enable. Detection and investigation work offline.
 
-**This source release is for evaluation.** The Debian and Ubuntu package starts with telemetry and enforcement off. You can test the alert workflow immediately, then enable local process collection to observe live activity.
+`dactl` is the agent's command-line tool and terminal console. Use it to read the evidence behind a finding, trace process ancestry, or review execution prevention decisions. The Defense view distinguishes files that **would have been blocked** in audit mode from executions the agent **actually blocked** in enforce mode.
 
 [Build and install](#build-and-install-on-debian-or-ubuntu) · [Inspect a test alert](#inspect-a-test-alert) · [Enable process collection](#enable-local-process-collection) · [Usage and licensing](#usage-and-licensing)
+
+## What an investigation looks like
+
+A legitimate installer and an unexpected shell can both run a file from `/tmp`. With temporary-path execution monitoring enabled, DarkAegis raises **Execution from temporary path** when it observes a successful execution there. In the console's **Alerts** view, select the finding. **Enter** shows the executed path and why the rule fired. **a** shows the recorded parent processes. **g** lists other findings for that same process instance, even if Linux later reuses its PID.
 
 ## Usage and licensing
 
@@ -15,7 +19,9 @@ DarkAegis is a Linux endpoint detection and response (EDR) agent that analyzes s
 
 ## Build and install on Debian or Ubuntu
 
-Use an amd64 evaluation machine with systemd and no existing DarkAegis installation. Build on the target distribution so the native binaries match its C library. You need an account with access to this repository and a Clang build that supports the BPF target.
+**This source release is for evaluation.** The package starts with telemetry and enforcement off. You can inspect a diagnostic alert immediately after installation, before enabling collection.
+
+Use an amd64 evaluation machine with systemd and no existing DarkAegis installation. Build on the target distribution so the native binaries match its C library. Use a Clang build that supports the BPF target.
 
 ### Install prerequisites and clone the repository
 
