@@ -11,6 +11,7 @@ DarkAegis is a Linux endpoint detection and response (EDR) agent that analyzes s
 - **Personal, noncommercial use is free.** You can use both tools on your own devices for personal purposes without an account, subscription, or activation. [Personal Use Grant](PERSONAL-USE-GRANT.md)
 - **Organizational evaluation.** An organization may evaluate the software for less than 32 consecutive calendar days under the [evaluation license](LICENSE.md).
 - **Business production use requires a paid DarkAegis endpoint license.** This applies when you use either tool to protect systems for your business, employer, or client, including on a personally owned device.
+- **Web dashboard.** The free personal edition includes only `darkaegis-agent` and `dactl`. The web dashboard requires a separate paid business or enterprise subscription.
 
 ## Build and install on Debian or Ubuntu
 
