@@ -1,26 +1,22 @@
-# DarkAegis for Linux
+# DarkAegis — Linux EDR agent for local threat detection
 
-DarkAegis observes selected activity on one Linux host and produces local,
-rule-based security findings. The package contains the `darkaegis-agent`
-system service and its matching `dactl` command and terminal console. They communicate through a protected
-Unix socket. This source release is for evaluation.
+DarkAegis is a Linux endpoint detection and response (EDR) agent that analyzes selected activity on a single host and produces rule-based security findings. Use `dactl` to inspect alerts and their evidence from the command line or an interactive terminal console. Both connect to the `darkaegis-agent` system service through a protected Unix socket.
 
-**Personal, noncommercial use is free.** You can use both tools on your own
-devices for personal purposes without an account, subscription, or activation.
+**This source release is for evaluation.** The Debian and Ubuntu package starts with telemetry and enforcement off. You can test the alert workflow immediately, then enable local process collection to observe live activity.
 
-**Business production use requires a paid DarkAegis endpoint license.**
-This applies when you use either tool to protect systems for your business,
-employer, or client, including on a personally owned device. An organization
-may evaluate the software for less than 32 consecutive calendar days under
-the evaluation license. [Personal Use Grant](PERSONAL-USE-GRANT.md) ·
-[Evaluation license](LICENSE.md)
+[Build and install](#build-and-install-on-debian-or-ubuntu) · [Inspect a test alert](#inspect-a-test-alert) · [Enable process collection](#enable-local-process-collection) · [Usage and licensing](#usage-and-licensing)
+
+## Usage and licensing
+
+- **Personal, noncommercial use is free.** You can use both tools on your own devices for personal purposes without an account, subscription, or activation. [Personal Use Grant](PERSONAL-USE-GRANT.md)
+- **Organizational evaluation.** An organization may evaluate the software for less than 32 consecutive calendar days under the [evaluation license](LICENSE.md).
+- **Business production use requires a paid DarkAegis endpoint license.** This applies when you use either tool to protect systems for your business, employer, or client, including on a personally owned device.
 
 ## Build and install on Debian or Ubuntu
 
-Use an amd64 evaluation machine with systemd. Build on the target distribution
-so the native binaries match its C library. Start from a machine that does
-not already have a DarkAegis installation. From an account with access to
-this repository, install the build prerequisites, clone it, and enter the checkout.
+Use an amd64 evaluation machine with systemd and no existing DarkAegis installation. Build on the target distribution so the native binaries match its C library. You need an account with access to this repository and a Clang build that supports the BPF target.
+
+### Install prerequisites and clone the repository
 
 ```sh
 sudo apt-get update
@@ -29,10 +25,9 @@ git clone https://github.com/darkaegis-security/darkaegis.git
 cd darkaegis
 ```
 
-Install the Rust toolchain manager (`rustup`) if needed. The userspace build
-was tested with Rust 1.95.0. The kernel collector uses a pinned nightly and
-`bpf-linker` 0.11.1 with LLVM 21. Make sure your Clang supports the BPF target.
-The first build downloads Rust dependencies. Build as your ordinary user.
+### Build the evaluation package
+
+Install the Rust toolchain manager (`rustup`) if needed. The userspace build was tested with Rust 1.95.0. The kernel collector uses the pinned nightly toolchain below and `bpf-linker` 0.11.1 with LLVM 21. Run the build as your ordinary user. The first build downloads Rust dependencies.
 
 ```sh
 rustup toolchain install 1.95.0
@@ -40,17 +35,27 @@ rustup override set 1.95.0
 rustup toolchain install nightly-2025-11-06 --component rust-src
 cargo install bpf-linker --version 0.11.1 --locked --no-default-features --features llvm-21
 ./scripts/build-deb.sh
+```
+
+### Install and start the agent
+
+```sh
 sudo apt install ./target/packages/darkaegis-agent_0.0.1~eval1_amd64.deb
 sudo dactl config check --config /etc/darkaegis/darkaegis.toml
+```
+
+After the configuration check succeeds, start the service and confirm that `dactl status` reports a running agent.
+
+```sh
 sudo systemctl enable --now darkaegis-agent
 sudo dactl status
 ```
 
-The package installs a conservative configuration with telemetry and enforcement
-off. On first start, `dactl status` should report a running agent. If startup
-fails, inspect `sudo journalctl -u darkaegis-agent -b -n 50`.
+If startup fails, inspect the service log with `sudo journalctl -u darkaegis-agent -b -n 50`.
 
-## Generate and investigate a first alert
+## Inspect a test alert
+
+Create a labeled diagnostic to verify that you can generate, list, and inspect an alert with telemetry off. The first command returns its `alert_id`.
 
 ```sh
 sudo dactl alerts test --severity informational --json
@@ -58,57 +63,74 @@ sudo dactl alerts recent --json
 sudo dactl console
 ```
 
-The first command creates a labeled diagnostic and returns its `alert_id`.
-Press **2** for Alerts, select the diagnostic with the arrow keys, and press
-**Enter** for details. For the same evidence from the command line, run
-`sudo dactl alerts show ALERT_ID --json` with the ID from the first command.
-Press **Esc** to go back, **?** for the current key bindings, and **q** to quit.
-**1** opens Overview, **3** Processes, **4** Health, and **5** Defense.
+In the console, press **2** for **Alerts**, select the diagnostic with the arrow keys, and press **Enter** to inspect its evidence. To see the same evidence from the command line, run `sudo dactl alerts show ALERT_ID --json`, replacing `ALERT_ID` with the returned ID.
+
+| Console key | Action |
+| --- | --- |
+| **1** / **2** / **3** | Open Overview / Alerts / Processes |
+| **4** / **5** | Open Health / Defense |
+| **Esc** / **?** / **q** | Go back / show key bindings / quit |
 
 ## Enable local process collection
 
-Edit `/etc/darkaegis/darkaegis.toml` and change `processes = false` to
-`processes = true` under `[telemetry]`. The package supplies the matching
-kernel object at the path in that section. Validate before restarting.
+In the existing `[telemetry]` section of `/etc/darkaegis/darkaegis.toml`, change `processes = false` to `processes = true`. The package supplies the matching kernel object at the configured path.
 
 ```sh
+sudoedit /etc/darkaegis/darkaegis.toml
 sudo dactl config check --config /etc/darkaegis/darkaegis.toml
-sudo systemctl restart darkaegis-agent
-sudo dactl status
 ```
 
-Open **3** in the console, then run `sleep 10` in a second terminal to produce
-ordinary process activity. Check **4** for collector health. A successful
-configuration check verifies the settings. The running agent reports whether
-the kernel accepted the selected collectors. Additional opt-in examples for
-process, network, and filesystem metadata are in `packaging/examples/`, also
-installed under `/usr/share/doc/darkaegis-agent/examples/`.
+After validation succeeds, restart the agent and open the console.
+
+```sh
+sudo systemctl restart darkaegis-agent
+sudo dactl status
+sudo dactl console
+```
+
+1. Press **4** for **Health** to see whether the kernel accepted the process collector. The configuration check above validates the settings. Collector health reports the runtime result.
+2. Press **3** for **Processes**. In a second terminal, run `sleep 10` and look for the process while it runs. This demonstrates ordinary process activity.
+
+For additional opt-in examples covering process, network, and filesystem metadata, see [packaging/examples](packaging/examples/) or the installed copies in `/usr/share/doc/darkaegis-agent/examples/`.
 
 ## Retain alerts across agent restarts
 
-In-memory alert details are bounded and can be lost on restart. To retain
-full alerts locally, create the protected data directory and set
-`enabled = true` in the existing `[local_alert_store]` section. Set
-`retention_days`, `max_records`, and `max_database_bytes` to suit the host.
-The packaged example sets a seven-day limit. Storage limits can remove older
-alerts sooner.
+The in-memory alert list has a size limit, and alert details can be lost on restart. To retain full alerts locally, create the protected data directory and open the configuration.
 
 ```sh
 sudo install -d -m 0700 -o root -g root /var/lib/darkaegis/alert-store
 sudoedit /etc/darkaegis/darkaegis.toml
+```
+
+In the existing `[local_alert_store]` section, set `enabled = true`. Set `retention_days`, `max_records`, and `max_database_bytes` to suit the host. The packaged example sets a seven-day limit. Record and storage limits can remove older alerts sooner.
+
+```sh
 sudo dactl config check --config /etc/darkaegis/darkaegis.toml
+```
+
+After validation succeeds, restart the agent, create a diagnostic, and check the local alert history.
+
+```sh
 sudo systemctl restart darkaegis-agent
 sudo dactl alerts test --severity informational --json
 sudo dactl alerts history --json
 ```
 
-To stop the evaluation and uninstall both tools, run
-`sudo systemctl disable --now darkaegis-agent` followed by
-`sudo apt remove darkaegis-agent`. Local evidence under `/var/lib/darkaegis`
-is preserved for the administrator.
+## Uninstall
+
+Stop the service and remove the package to uninstall both tools. Local evidence under `/var/lib/darkaegis` is preserved for the administrator.
+
+```sh
+sudo systemctl disable --now darkaegis-agent
+sudo apt remove darkaegis-agent
+```
 
 ## Source checks and notices
 
-Run `cargo test --locked --workspace` for the userspace tests.
-Individual source files and bundled dependencies carry their applicable
-notices.
+Run the userspace tests from the checkout.
+
+```sh
+cargo test --locked --workspace
+```
+
+Individual source files and bundled dependencies carry their applicable notices.
