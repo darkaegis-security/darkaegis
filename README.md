@@ -6,6 +6,13 @@ DarkAegis is a Linux endpoint detection and response (EDR) tool written in Rust 
 
 [Build and install](#build-and-install-on-debian-or-ubuntu) · [Inspect a test alert](#inspect-a-test-alert) · [Enable process collection](#enable-local-process-collection) · [Usage and licensing](#usage-and-licensing)
 
+## Operator guides
+
+- [Administer darkaegis-agent](guides/darkaegis-agent.md) — choose what the host collects, keep evidence across restarts, and verify which protections are active.
+- [Investigate with dactl](guides/dactl.md) — follow a finding from the alert queue to the process, its ancestry, related activity, and any recorded response.
+
+The Debian package installs both guides under `/usr/share/doc/darkaegis-agent/guides/` for offline use.
+
 ## What an investigation looks like
 
 A legitimate installer and an unexpected shell can both run a file from `/tmp`. With temporary-path execution monitoring enabled, DarkAegis raises **Execution from temporary path** when it observes a successful execution there. In the console's **Alerts** view, select the finding. **Enter** shows the executed path and why the rule fired. **a** shows the recorded parent processes. **g** lists other findings for that same process instance, even if Linux later reuses its PID.
@@ -98,7 +105,7 @@ sudo dactl console
 1. Press **4** for **Health** to see whether the kernel accepted the process collector. The configuration check above validates the settings. Collector health reports the runtime result.
 2. Press **3** for **Processes**. In a second terminal, run `sleep 10` and look for the process while it runs. This demonstrates ordinary process activity.
 
-For additional opt-in examples covering process, network, and filesystem metadata, see [packaging/examples](packaging/examples/) or the installed copies in `/usr/share/doc/darkaegis-agent/examples/`.
+For additional opt-in examples covering process, network, and filesystem metadata, see `packaging/examples/` in the source tree or the installed copies in `/usr/share/doc/darkaegis-agent/examples/`.
 
 ## Retain alerts across agent restarts
 
