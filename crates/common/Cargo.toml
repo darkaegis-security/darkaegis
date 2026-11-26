@@ -1,0 +1,19 @@
+[package]
+name = "darkaegis-common"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+darkaegis-events = { path = "../events" }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+sha2.workspace = true
+libc.workspace = true
+rustix = { workspace = true, features = ["fs", "process", "std"] }
+time = { workspace = true, features = ["parsing"] }
+
+[lints]
+workspace = true

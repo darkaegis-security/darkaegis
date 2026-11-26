@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Build a native evaluation package without installing anything on the build host.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+arch=$(dpkg --print-architecture)
+if [[ $arch != amd64 || $(uname -m) != x86_64 ]]; then
+    echo "The evaluation package currently targets native Debian/Ubuntu amd64." >&2
+    exit 1
+fi
+for tool in cargo clang dpkg-deb readelf; do
+    command -v "$tool" >/dev/null || { echo "Required build tool missing: $tool" >&2; exit 1; }
+done
+
+cargo build --locked --release --target-dir target/native -p darkaegis-agent -p dactl
+scripts/build-ebpf.sh
+
+mkdir -p target/packages
+stage=$(mktemp -d "$root/target/packages/build.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+tree="$stage/root"
+objects="$tree/usr/lib/darkaegis/ebpf"
+docs="$tree/usr/share/doc/darkaegis-agent"
+install -d "$tree/DEBIAN" "$tree/usr/bin" "$objects" "$docs"
+for tool in darkaegis-agent dactl; do
+    install -m 0755 "target/native/release/$tool" "$tree/usr/bin/$tool"
+done
+install -m 0644 target/ebpf/bpfel-unknown-none/release/darkaegis-ebpf "$objects/"
+
+build_object() {
+    local input=$1 output=$2
+    shift 2
+    clang -target bpf -O2 -g -Wall -Werror -fdebug-compilation-dir=. \
+        "-fdebug-prefix-map=$root=." "$@" -c "$input" -o "$objects/$output"
+}
+build_object ebpf/exec-source/current_exec.bpf.c darkaegis-current-exec.bpf.o
+build_object ebpf/exec-source/graph_exec.bpf.c darkaegis-graph-exec.bpf.o
+build_object ebpf/exec-source/exec_arguments.bpf.c darkaegis-exec-arguments.bpf.o -D__TARGET_ARCH_x86 -DDA_ARGUMENT_GRAPH=1
+build_object ebpf/identity-source/task_birth_source.bpf.c darkaegis-task-birth.bpf.o
+build_object ebpf/file-actor/file_actor.bpf.c darkaegis-file-actor.bpf.o
+build_object ebpf/exec-source/interpreter_evidence.bpf.c darkaegis-interpreter-evidence.bpf.o
+build_object ebpf/exec-source/persistence_mutation.bpf.c darkaegis-persistence-mutation.bpf.o
+install -Dm 0644 packaging/darkaegis.toml "$tree/etc/darkaegis/darkaegis.toml"
+install -Dm 0644 packaging/systemd/darkaegis-agent.service "$tree/usr/lib/systemd/system/darkaegis-agent.service"
+install -m 0644 README.md LICENSE.md PERSONAL-USE-GRANT.md "$docs/"
+install -d "$docs/examples" "$docs/ebpf-source"
+install -m 0644 packaging/examples/*.toml "$docs/examples/"
+cp -r ebpf/{exec-source,file-actor,identity-source} "$docs/ebpf-source/"
+install -Dm 0644 vendor/libsqlite3-sys-*/LICENSE "$docs/licenses/libsqlite3-sys"
+
+# Record the minimum glibc symbol version required by these native binaries.
+glibc=$(readelf -VW "$tree"/usr/bin/{darkaegis-agent,dactl} | \
+    sed -n 's/.*Name: GLIBC_\([0-9][0-9.]*\).*/\1/p' | sort -Vu | tail -1)
+[[ -n $glibc ]]
+cat > "$tree/DEBIAN/control" <<EOF
+Package: darkaegis-agent
+Version: 0.0.1~eval1
+Architecture: amd64
+Maintainer: DarkAegis <darkaegis-security@users.noreply.github.com>
+Depends: libc6 (>= $glibc), libgcc-s1, systemd, init-system-helpers
+Description: DarkAegis local Linux security agent and operator console
+ Collects selected host metadata and exposes local rule findings to dactl.
+EOF
+echo /etc/darkaegis/darkaegis.toml > "$tree/DEBIAN/conffiles"
+for script in postinst prerm postrm; do
+    install -m 0755 "packaging/deb/$script" "$tree/DEBIAN/$script"
+done
+package="target/packages/darkaegis-agent_0.0.1~eval1_amd64.deb"
+dpkg-deb --root-owner-group --build "$tree" "$stage/package.deb"
+mv -- "$stage/package.deb" "$package"
+echo "$package"

@@ -1,0 +1,12 @@
+# Full alert persistence; requires a pre-existing daemon-owned 0700 directory.
+# Example path is not created by config check or by enabling this switch.
+schema_version = 1
+
+[local_alert_store]
+enabled = true
+path = "/var/lib/darkaegis/alert-store/alerts.db"
+max_records = 10000
+retention_days = 7
+max_database_bytes = 67108864
+queue_capacity = 256
+maintenance_interval_seconds = 60

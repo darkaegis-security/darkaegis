@@ -1,0 +1,28 @@
+[package]
+name = "darkaegis-telemetry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+interpreter-evidence = ["dep:darkaegis-common"]
+persistence-evidence = ["dep:darkaegis-common"]
+
+[dependencies]
+aya.workspace = true
+darkaegis-common = {path="../common",optional=true}
+darkaegis-behavior = { path = "../behavior" }
+darkaegis-ebpf-types = { path = "../../ebpf/darkaegis-ebpf-types" }
+darkaegis-events = { path = "../events" }
+darkaegis-linux-fanotify = { path = "../linux-fanotify" }
+darkaegis-storage = { path = "../storage" }
+libc.workspace = true
+rustix = { workspace = true, features = ["process", "fs"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

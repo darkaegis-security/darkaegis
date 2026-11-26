@@ -1,0 +1,24 @@
+[Unit]
+Description=DarkAegis Linux behavioral security agent
+After=local-fs.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/darkaegis-agent --config /etc/darkaegis/darkaegis.toml
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=10
+RuntimeDirectory=darkaegis
+RuntimeDirectoryMode=0750
+StateDirectory=darkaegis
+StateDirectoryMode=0750
+UMask=0027
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=darkaegis
+
+[Install]
+WantedBy=multi-user.target

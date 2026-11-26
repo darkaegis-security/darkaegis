@@ -1,0 +1,17 @@
+[package]
+name = "darkaegis-behavior"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+darkaegis-events = { path = "../events" }
+serde.workspace = true
+
+[dev-dependencies]
+darkaegis-storage = { path = "../storage" }
+serde_json.workspace = true
+
+[lints]
+workspace = true

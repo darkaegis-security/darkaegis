@@ -1,0 +1,38 @@
+[package]
+name = "darkaegis-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+local-alert-sqlite = ["darkaegis-storage/sqlite-alerts"]
+local-alert-fault-evidence = ["local-alert-sqlite", "darkaegis-storage/sqlite-fault-evidence"]
+default = ["local-alert-sqlite"]
+
+[dependencies]
+nix = { version = "0.30.1", default-features = false, features = ["fs", "user"] }
+darkaegis-behavior = { path = "../behavior" }
+darkaegis-common = { path = "../common" }
+darkaegis-detection = { path = "../detection" }
+darkaegis-events = { path = "../events" }
+darkaegis-protocol = { path = "../protocol" }
+darkaegis-response = { path = "../response" }
+darkaegis-linux-fanotify = { path = "../linux-fanotify" }
+darkaegis-scoring = { path = "../scoring" }
+darkaegis-storage = { path = "../storage" }
+darkaegis-telemetry = { path = "../telemetry", features = ["interpreter-evidence", "persistence-evidence"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+rustix = { workspace = true, features = ["process", "event"] }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zbus = { version = "=5.19.0", default-features = false, features = ["tokio"] }
+
+[dependencies.darkaegis-features]
+path = "../features"
+
+[lints]
+workspace = true

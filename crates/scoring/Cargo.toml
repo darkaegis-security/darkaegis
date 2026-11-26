@@ -1,0 +1,12 @@
+[package]
+name = "darkaegis-scoring"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+darkaegis-events = { path = "../events" }
+
+[lints]
+workspace = true

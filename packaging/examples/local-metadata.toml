@@ -1,0 +1,34 @@
+# Review each category before use. This collects metadata locally, not payloads.
+schema_version = 1
+
+[telemetry]
+processes = true
+process_ebpf_object_path = "/usr/lib/darkaegis/ebpf/darkaegis-ebpf"
+
+[telemetry.network]
+enabled = true
+inbound = false
+outbound = true
+tcp = true
+udp = false
+failed_attempts = false
+
+[telemetry.filesystem]
+enabled = true
+system_configuration_writes = true
+service_unit_writes = true
+scheduled_task_writes = false
+ssh_configuration_writes = false
+authorized_keys_writes = false
+sudoers_writes = false
+shell_startup_writes = false
+privileged_binary_writes = false
+temporary_file_execution = false
+
+[telemetry.signal_context]
+enabled = true
+process_faults = true
+privilege_changes = false
+memory_activity = false
+executable_images = false
+process_access = false

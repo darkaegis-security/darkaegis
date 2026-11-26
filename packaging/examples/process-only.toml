@@ -1,0 +1,6 @@
+# Smallest useful opt-in: process lifecycle only. No durable alert store.
+schema_version = 1
+
+[telemetry]
+processes = true
+process_ebpf_object_path = "/usr/lib/darkaegis/ebpf/darkaegis-ebpf"

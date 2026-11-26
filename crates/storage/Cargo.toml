@@ -1,0 +1,22 @@
+[package]
+name = "darkaegis-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+sqlite-alerts = ["dep:darkaegis-events", "dep:libc", "dep:rusqlite"]
+fault-evidence-admission = ["dep:darkaegis-events"]
+sqlite-fault-evidence = ["sqlite-alerts", "fault-evidence-admission"]
+
+[dependencies]
+darkaegis-events = { path = "../events", optional = true }
+libc = { workspace = true, optional = true }
+rusqlite = { workspace = true, optional = true }
+rustix = { workspace = true, features = ["fs", "std"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

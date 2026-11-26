@@ -1,0 +1,13 @@
+# Local evaluation defaults. Set processes = true to enable process collection.
+schema_version = 1
+
+[telemetry]
+processes = false
+process_ebpf_object_path = "/usr/lib/darkaegis/ebpf/darkaegis-ebpf"
+
+[local_alert_store]
+enabled = false
+path = "/var/lib/darkaegis/alert-store/alerts.db"
+retention_days = 7
+max_records = 10000
+max_database_bytes = 67108864

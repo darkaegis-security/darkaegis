@@ -1,0 +1,40 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.87"
+publish = false
+
+[workspace.dependencies]
+aya = { version = "0.14.0", default-features = false }
+libc = "0.2.189"
+rustix = { version = "=0.38.44", default-features = false, features = ["time"] }
+rusqlite = { version = "=0.40.2", features = ["bundled", "limits"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+sha2 = "0.11.0"
+time = { version = "=0.3.44", default-features = false, features = ["std", "local-offset"] }
+tokio = { version = "1.53.1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+toml = "1.1.6"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+
+[patch.crates-io]
+# libsqlite3-sys 0.38.2 still bundles SQLite 3.53.2. Keep its Rust binding
+# unchanged while pinning the verified upstream 3.53.4 amalgamation locally.
+libsqlite3-sys = { path = "vendor/libsqlite3-sys-0.38.2-sqlite-3.53.4" }
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "deny"
+unwrap_used = "deny"
