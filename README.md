@@ -1,6 +1,6 @@
 # DarkAegis — privacy-first Linux EDR
 
-DarkAegis is a Linux endpoint detection and response (EDR) tool written in Rust for administrators who want to investigate suspicious activity directly on a host. Its agent uses eBPF to observe process and network activity and can monitor changes to files such as cron configuration and systemd service units. You choose which collectors to enable. Detection and investigation work offline.
+[DarkAegis](https://darkaegis.io/edr.html) is a Linux endpoint detection and response (EDR) tool written in Rust for administrators who want to investigate suspicious activity directly on a host. Its agent uses eBPF to observe process and network activity and can monitor changes to files such as cron configuration and systemd service units. You choose which collectors to enable. Detection and investigation work offline.
 
 `dactl` is the agent's command-line tool and terminal console. Use it to read the evidence behind a finding, trace process ancestry, or review execution prevention decisions. The Defense view distinguishes files that **would have been blocked** in audit mode from executions the agent **actually blocked** in enforce mode.
 
