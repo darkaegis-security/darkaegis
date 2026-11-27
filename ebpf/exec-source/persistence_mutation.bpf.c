@@ -131,7 +131,8 @@ static __attribute__((always_inline)) int enter(void *ctx,u32 operation){
     u32 zero=0;struct config *cfg=lookup(&MUTATION_CONFIG,&zero);if(!cfg || !cfg->enabled)return 0;
     u64 cg=current_cgroup();if(!lookup(&MUTATION_CGROUPS,&cg))return 0;
     struct scratch *s=lookup(&MUTATION_SCRATCH,&zero);if(!s)return 0;
-    __builtin_memset(s,0,sizeof(*s));if(read_actor(&s->event.actor))return 0;
+    /* BPF has no libc memset. Force inline stores for this large map value. */
+    __builtin_memset_inline(s,0,sizeof(*s));if(read_actor(&s->event.actor))return 0;
     u64 file_pointer=0,dentry_pointer=0;
     if(operation==5 || operation==6){
         struct dentry *d=(void *)(unsigned long)((u64 *)ctx)[operation==5?1:2];
@@ -187,7 +188,7 @@ static __attribute__((always_inline)) int finish(void *ctx,u32 operation,u32 ret
         if(!pending)return 0;
     }
     u32 zero=0;struct scratch *s=lookup(&MUTATION_SCRATCH,&zero);if(!s){remove_key(&MUTATION_PENDING,&key);count(0);return 0;}
-    __builtin_memset(s,0,sizeof(*s));s->event=pending->event;struct dentry *d=(void *)(unsigned long)pending->dentry_pointer;
+    __builtin_memset_inline(s,0,sizeof(*s));s->event=pending->event;struct dentry *d=(void *)(unsigned long)pending->dentry_pointer;
     struct file *file=(void *)(unsigned long)pending->file_pointer;
     remove_key(&MUTATION_PENDING,&key);
     s64 result=(s64)((u64 *)ctx)[return_index];
