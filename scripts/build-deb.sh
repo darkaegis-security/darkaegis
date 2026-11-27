@@ -20,6 +20,9 @@ cargo build --locked --release --target-dir target/native -p darkaegis-agent -p 
     --config "build.rustflags=[\"--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo\",\"--remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/rustup\",\"--remap-path-prefix=$root=.\"]"
 scripts/build-ebpf.sh
 
+# Package permissions must be independent of the build user's umask. The
+# agent verifies that its privileged collector objects cannot be group-written.
+umask 022
 mkdir -p target/packages
 stage=$(mktemp -d "$root/target/packages/build.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
