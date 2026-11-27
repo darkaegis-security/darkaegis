@@ -27,6 +27,7 @@ mod pre_exec_resolved;
 mod pre_exec_resolved_source;
 #[cfg(feature = "interpreter-evidence")]
 pub mod script_exec_experiment;
+mod kernel_prototype;
 pub mod task_birth_source;
 
 pub use binary_fingerprint::{

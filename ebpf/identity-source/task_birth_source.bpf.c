@@ -66,6 +66,12 @@ struct { __uint(type, 9); __uint(max_entries, 65536); __type(key, u64); __type(v
 /* read/map failure, tail-call miss, unsupported pidfs binding, emitted hooks,
  * compatibility-ABI candidate observations excluded from memfd bookkeeping */
 struct { __uint(type, 2); __uint(max_entries, 5); __type(key, u32); __type(value, u64); } BIRTH_LOSS SEC(".maps");
+/* On single-argument sched_process_exit kernels, taskstats_exit receives
+ * do_exit's atomic last-thread result before the scheduler event. The task's
+ * own birth and pid_tgid bind the handoff across CPU migration and TID reuse. */
+struct exit_witness { u64 thread_birth; u32 group_dead, reserved; };
+struct { __uint(type, 9); __uint(max_entries, 4096); __type(key, u64); __type(value, struct exit_witness); } EXIT_WITNESSES SEC(".maps");
+static long (*const delete_elem)(void *, const void *) = (void *)3;
 static void *(*const lookup)(void *, const void *) = (void *)1;
 static long (*const update)(void *, const void *, const void *, u64) = (void *)2;
 static u64 (*const clock_ns)(void) = (void *)5;
@@ -130,7 +136,7 @@ int da_task_birth_read(struct bpf_iter__task *ctx) {
     if (identity(ctx->task, &id, &ino) || retain(&id, ino) || seq_write(ctx->meta->seq, &id, sizeof(id))) loss(0);
     return 0;
 }
-INLINE int dispatch(struct bpf_raw_tracepoint_args *ctx, const struct task_identity *id, u32 kind) {
+INLINE int dispatch(struct bpf_raw_tracepoint_args *ctx, const struct task_identity *id, u32 kind, u32 group_dead) {
     u32 zero = 0;
     struct birth_context *out = lookup(&BIRTH_CTX, &zero);
     if (!out) { loss(0); return 0; }
@@ -158,7 +164,7 @@ INLINE int dispatch(struct bpf_raw_tracepoint_args *ctx, const struct task_ident
         struct task_struct *task = (void *)ctx->args[0];
         struct signal_struct *signal = 0;
         u32 flags = 0;
-        out->flags = ctx->args[1] ? 1 : 0; /* kernel group_dead, not leader exit */
+        out->flags = group_dead; /* kernel group_dead, not leader exit */
         if (READ(out->exit_code, task, exit_code) || READ(signal, task, signal) || !signal || READ(flags, signal, flags)) { loss(0); return 0; }
         if ((flags & 4) && READ(out->exit_code, signal, group_exit_code)) { loss(0); return 0; }
     }
@@ -171,19 +177,43 @@ SEC("raw_tracepoint/sched_process_fork")
 int da_task_birth_fork(struct bpf_raw_tracepoint_args *ctx) {
     struct task_identity id = {}; u64 ino = 0;
     if (identity((void *)ctx->args[1], &id, &ino) || retain(&id, ino)) { loss(0); return 0; }
-    return dispatch(ctx, &id, 1);
+    return dispatch(ctx, &id, 1, 0);
 }
 SEC("raw_tracepoint/sched_process_exec")
 int da_task_birth_exec(struct bpf_raw_tracepoint_args *ctx) {
     struct task_identity id = {}; u64 ino = 0;
     if (identity((void *)ctx->args[0], &id, &ino) || retain(&id, ino)) { loss(0); return 0; }
-    return dispatch(ctx, &id, 2);
+    return dispatch(ctx, &id, 2, 0);
 }
 SEC("raw_tracepoint/sched_process_exit")
 int da_task_birth_exit(struct bpf_raw_tracepoint_args *ctx) {
     struct task_identity id = {}; u64 ino = 0;
     if (identity((void *)ctx->args[0], &id, &ino) || retain(&id, ino)) { loss(0); return 0; }
-    return dispatch(ctx, &id, 3);
+    return dispatch(ctx, &id, 3, ctx->args[1] != 0);
+}
+SEC("fentry/taskstats_exit")
+int da_exit_witness(u64 *ctx) {
+    struct task_struct *task = (void *)ctx[0];
+    const u64 key = current_pid_tgid();
+    const u32 group_dead = (u32)ctx[1];
+    struct exit_witness w = {.group_dead = group_dead};
+    if (!task || group_dead > 1 || READ(w.thread_birth, task, start_time) ||
+        !w.thread_birth || update(&EXIT_WITNESSES, &key, &w, 0)) loss(0);
+    return 0;
+}
+SEC("raw_tracepoint/sched_process_exit")
+int da_task_exit_legacy(struct bpf_raw_tracepoint_args *ctx) {
+    struct task_struct *task = (void *)ctx->args[0];
+    const u64 key = current_pid_tgid();
+    struct exit_witness *stored = lookup(&EXIT_WITNESSES, &key);
+    if (!stored) { loss(0); return 0; }
+    struct exit_witness w = *stored;
+    u64 thread_birth = 0, ino = 0;
+    struct task_identity id = {};
+    if (delete_elem(&EXIT_WITNESSES, &key) || !task ||
+        READ(thread_birth, task, start_time) || thread_birth != w.thread_birth ||
+        identity(task, &id, &ino) || retain(&id, ino)) { loss(0); return 0; }
+    return dispatch(ctx, &id, 3, w.group_dead);
 }
 /* Processes alive at collector startup acquire exact state on their first
  * syscall. Descendants are seeded at fork. A miss reads only kernel metadata. */

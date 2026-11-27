@@ -48,5 +48,5 @@ exec cargo +"${ebpf_toolchain}" build \
     --target "${bpf_target}" \
     --target-dir "${repository_root}/target/ebpf" \
     --config "target.${bpf_target}.linker=\"${bpf_linker}\"" \
-    --config "target.${bpf_target}.rustflags=[\"-C\",\"link-arg=--btf\",\"--remap-path-prefix=${repository_root}=.\"]" \
+    --config "target.${bpf_target}.rustflags=[\"-C\",\"link-arg=--btf\",\"--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo\",\"--remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/rustup\",\"--remap-path-prefix=${repository_root}=.\"]" \
     -Z build-std=core

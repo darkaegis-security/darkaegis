@@ -4,6 +4,7 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
+version=0.0.1~eval2
 arch=$(dpkg --print-architecture)
 if [[ $arch != amd64 || $(uname -m) != x86_64 ]]; then
     echo "The evaluation package currently targets native Debian/Ubuntu amd64." >&2
@@ -13,7 +14,10 @@ for tool in cargo clang dpkg-deb readelf; do
     command -v "$tool" >/dev/null || { echo "Required build tool missing: $tool" >&2; exit 1; }
 done
 
-cargo build --locked --release --target-dir target/native -p darkaegis-agent -p dactl
+# Map dependency and toolchain paths as well as this checkout. Rust embeds
+# source locations in panic messages even when debug information is disabled.
+cargo build --locked --release --target-dir target/native -p darkaegis-agent -p dactl \
+    --config "build.rustflags=[\"--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo\",\"--remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/rustup\",\"--remap-path-prefix=$root=.\"]"
 scripts/build-ebpf.sh
 
 mkdir -p target/packages
@@ -56,7 +60,7 @@ glibc=$(readelf -VW "$tree"/usr/bin/{darkaegis-agent,dactl} | \
 [[ -n $glibc ]]
 cat > "$tree/DEBIAN/control" <<EOF
 Package: darkaegis-agent
-Version: 0.0.1~eval1
+Version: $version
 Architecture: amd64
 Maintainer: DarkAegis <darkaegis-security@users.noreply.github.com>
 Depends: libc6 (>= $glibc), libgcc-s1, systemd, init-system-helpers
@@ -67,7 +71,7 @@ echo /etc/darkaegis/darkaegis.toml > "$tree/DEBIAN/conffiles"
 for script in postinst prerm postrm; do
     install -m 0755 "packaging/deb/$script" "$tree/DEBIAN/$script"
 done
-package="target/packages/darkaegis-agent_0.0.1~eval1_amd64.deb"
+package="target/packages/darkaegis-agent_${version}_${arch}.deb"
 dpkg-deb --root-owner-group --build "$tree" "$stage/package.deb"
 mv -- "$stage/package.deb" "$package"
 echo "$package"

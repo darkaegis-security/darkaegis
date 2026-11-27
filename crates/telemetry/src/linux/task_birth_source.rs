@@ -104,6 +104,23 @@ impl Drop for TaskBirthMapPins {
         let _ = self.cleanup();
     }
 }
+// The legacy raw hook has only a task pointer. Only select it for the
+// known legacy layout. A malformed advertised group_dead is a startup error.
+fn needs_exit_witness(format: &str) -> Result<bool, String> {
+    if format.lines().any(|line| {
+        line.trim_start().starts_with("field:") && line.contains("group_dead")
+    }) {
+        super::parse_pre_exec_final_exit_tracepoint_layout(format)?;
+        return Ok(false);
+    }
+    super::validate_tracepoint_fields(
+        "sched_process_exit",
+        format,
+        &[("pid", 24, 4), ("prio", 28, 4)],
+    )?;
+    Ok(true)
+}
+
 impl LinuxTaskBirthSource {
     /// Normalize a source-bound lifecycle record using the selected immutable
     /// domain. Used by isolated integration qualification before rollout.
@@ -291,7 +308,17 @@ impl LinuxTaskBirthSource {
                 return Err(format!("unshared exact process map: {name}"));
             }
         }
-        super::validate_pre_exec_final_exit_tracepoint_layout()?;
+        let format = super::read_tracepoint_format("sched", "sched_process_exit")?;
+        let exit_program = if needs_exit_witness(&format)? {
+            let bytes = fs::read("/sys/kernel/btf/vmlinux").map_err(|e| e.to_string())?;
+            super::kernel_prototype::check(&bytes, "taskstats_exit", 2, "task_struct", 0)
+                .map_err(|reason| format!("legacy sched_process_exit requires taskstats_exit: {reason}"))?;
+            let btf = Btf::from_sys_fs().map_err(|e| e.to_string())?;
+            super::attach_fentry(&mut self.object, "da_exit_witness", "taskstats_exit", &btf)?;
+            "da_task_exit_legacy"
+        } else {
+            "da_task_birth_exit"
+        };
         let mut calls = ProgramArray::try_from(
             self.object
                 .map_mut("BIRTH_CALLS")
@@ -324,7 +351,7 @@ impl LinuxTaskBirthSource {
         for (name, hook) in [
             ("da_task_birth_fork", "sched_process_fork"),
             ("da_task_birth_exec", "sched_process_exec"),
-            ("da_task_birth_exit", "sched_process_exit"),
+            (exit_program, "sched_process_exit"),
             ("da_task_birth_seed", "sys_enter"),
             ("da_task_birth_sys_exit", "sys_exit"),
         ] {

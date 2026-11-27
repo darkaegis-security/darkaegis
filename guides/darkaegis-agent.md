@@ -89,6 +89,8 @@ Use `sudo dactl protection --json` or **5 Defense** in the console to check the 
 
 ## Troubleshoot the host
 
+File-response policies that use exact process identity require the kernel to report when the **last thread** of a process exits. On stock Debian 13.8 (amd64 kernel 6.12.118), the agent reads that decision from the kernel’s task accounting hook. On kernels that include it in the scheduler exit event, the agent reads it there. Selection is automatic. If startup reports an unsupported exit hook, check the service journal and the running kernel before relying on that policy.
+
 | Symptom | What to check |
 | --- | --- |
 | Cannot connect or permission denied | Run `systemctl is-active darkaegis-agent`, then `sudo dactl status`. If you configured a different socket, pass its path with `--socket`. |

@@ -28,7 +28,7 @@ A legitimate installer and an unexpected shell can both run a file from `/tmp`. 
 
 **This source release is for evaluation.** The package starts with telemetry and enforcement off. You can inspect a diagnostic alert immediately after installation, before enabling collection.
 
-Use an amd64 evaluation machine with systemd and no existing DarkAegis installation. Build on the target distribution so the native binaries match its C library. Use a Clang build that supports the BPF target.
+Use an amd64 evaluation machine with systemd. To upgrade an existing standalone evaluation, install the newer package with the same APT command below. APT preserves local configuration changes and restarts a running agent. Build on the target distribution so the native binaries match its C library. Use a Clang build that supports the BPF target.
 
 ### Install prerequisites and clone the repository
 
@@ -41,20 +41,20 @@ cd darkaegis
 
 ### Build the evaluation package
 
-Install the Rust toolchain manager (`rustup`) if needed. The userspace build was tested with Rust 1.95.0. The kernel collector uses the pinned nightly toolchain below and `bpf-linker` 0.11.1 with LLVM 21. Run the build as your ordinary user. The first build downloads Rust dependencies.
+Install LLVM 21 development files for the linker (on Ubuntu 26.04, `sudo apt-get install llvm-21-dev`). The build command below assumes the LLVM prefix is `/usr/lib/llvm-21`. Install the Rust toolchain manager (`rustup`) if needed. The userspace build was tested with Rust 1.95.0. The kernel collector uses the pinned nightly toolchain below and `bpf-linker` 0.11.1 with LLVM 21. Run the build as your ordinary user. The first build downloads Rust dependencies.
 
 ```sh
 rustup toolchain install 1.95.0
 rustup override set 1.95.0
 rustup toolchain install nightly-2025-11-06 --component rust-src
-cargo install bpf-linker --version 0.11.1 --locked --no-default-features --features llvm-21
+LLVM_PREFIX=/usr/lib/llvm-21 PATH="/usr/lib/llvm-21/bin:$PATH" cargo install bpf-linker --version 0.11.1 --locked --no-default-features --features llvm-21
 ./scripts/build-deb.sh
 ```
 
 ### Install and start the agent
 
 ```sh
-sudo apt install ./target/packages/darkaegis-agent_0.0.1~eval1_amd64.deb
+sudo apt install ./target/packages/darkaegis-agent_0.0.1~eval2_amd64.deb
 sudo dactl config check --config /etc/darkaegis/darkaegis.toml
 ```
 
