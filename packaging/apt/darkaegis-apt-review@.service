@@ -1,0 +1,17 @@
+[Unit]
+Description=Verify local APT file observations for DarkAegis
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/darkaegis/apt-review review %i
+ExecStopPost=/usr/lib/darkaegis/apt-review cleanup %i
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=15min
+MemoryMax=384M
+UMask=0077
+PrivateNetwork=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/cache/apt/archives/.darkaegis-review /var/lib/darkaegis/apt-review

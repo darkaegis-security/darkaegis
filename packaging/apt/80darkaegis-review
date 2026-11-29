@@ -1,0 +1,3 @@
+// Optional local review. Package management always continues if the observer is unavailable.
+DPkg::Pre-Install-Pkgs { "if test -x /usr/lib/darkaegis/apt-review; then /usr/lib/darkaegis/apt-review begin || :; fi; cat >/dev/null"; };
+DPkg::Post-Invoke { "if test -x /usr/lib/darkaegis/apt-review; then /usr/lib/darkaegis/apt-review finish || :; fi"; };

@@ -1,0 +1,714 @@
+#!/usr/bin/python3 -I
+"""Debian APT hook. Only the post-transaction worker reads endpoint evidence."""
+
+import contextlib
+import datetime
+import email.utils
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import uuid
+
+CACHE = Path("/var/cache/apt/archives")
+JOBS = CACHE / ".darkaegis-review"
+RECEIPTS = Path("/var/lib/darkaegis/apt-review")
+CONF = Path("/etc/darkaegis/darkaegis.toml")
+BOOT = Path("/proc/sys/kernel/random/boot_id")
+LISTS = Path("/var/lib/apt/lists")
+EXACT = "linux_task_birth_monotonic_ns_v1"
+CLOCK_TICKS = os.sysconf("SC_CLK_TCK")
+SAFE_PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]*")
+RULES = {
+    "DA-PERSIST-" + family + "-" + op
+    for family in ("CRON", "SYSTEMD-SERVICE", "AUTHORIZED-KEYS")
+    for op in ("WRITE", "RENAME")
+}
+RULES.update({"DA-PERSIST-SSH-AUTHORIZED-KEYS-WRITE", "DA-PERSIST-SYSTEMD-SERVICE-CREATED"})
+MAX_ALERTS = 4096
+MAX_ARCHIVE = 1 << 30
+MAX_MEMBER = 16 << 20
+
+
+def private(path):
+    path.mkdir(mode=0o700, exist_ok=True)
+    s = path.lstat()
+    if not stat.S_ISDIR(s.st_mode) or s.st_uid or s.st_mode & 0o077:
+        raise ValueError("review directory permissions")
+
+
+def protected(path):
+    return all(
+        not p.is_symlink() and p.stat().st_uid == 0 and not p.stat().st_mode & 0o022
+        for p in (path, *path.parents)
+    )
+
+
+def object_id(s):
+    return [s.st_dev, s.st_ino]
+
+
+def kernel_object(v):
+    return [os.makedev(v["device_major"], v["device_minor"]), int(v["inode"])]
+
+
+def path_text(v):
+    if v.get("encoding") == "unix_bytes":
+        return os.fsdecode(bytes.fromhex(v["value"]))
+    return None
+
+
+def atomic(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(json.dumps(data, allow_nan=False, separators=(",", ":")).encode())
+            f.flush()
+            os.fsync(f.fileno())
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def settings():
+    import tomllib
+
+    with CONF.open("rb") as f:
+        cfg = tomllib.load(f)
+    history = cfg.get("event_history", {})
+    alerts = cfg.get("local_alert_store", {})
+    source = cfg.get("telemetry", {}).get("persistence_evidence", {})
+    if not all(v.get("enabled") for v in (history, alerts, source)):
+        return None
+    if not alerts.get("path"):
+        return None
+    return [
+        alerts["path"],
+        history.get("path", "/var/lib/darkaegis/event-history/events.sqlite3"),
+    ]
+
+
+def apt_identity(operation):
+    # APT forks a helper for shell hooks; use its outermost contiguous APT ancestor.
+    managers = {
+        tuple(object_id(Path("/usr/bin", name).stat())) for name in ("apt", "apt-get")
+    }
+    found = None
+    boot = BOOT.read_text().strip()
+    pid = os.getppid()
+    for _ in range(8):
+        if pid < 2:
+            break
+        proc = Path("/proc") / str(pid)
+        image = tuple(object_id((proc / "exe").stat()))
+        info = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+        ticks = int(info[19])
+        identity = {"pid": pid, "ticks": ticks, "boot": boot, "image": list(image)}
+        if operation == "finish":
+            # Reinstalling APT can replace its on-disk image before its post hook.
+            saved = JOBS / f"{boot}-{pid}-{ticks}" / "begin"
+            if saved.is_file() and json.loads(saved.read_bytes())["apt"] == identity:
+                return identity
+        if image in managers:
+            found = identity
+        elif found:
+            break
+        pid = int(info[1])
+    return found if operation == "begin" else None
+
+
+def hooks(operation):
+    dbs = settings()
+    actor = apt_identity(operation) if dbs else None
+    if not actor:
+        return
+    if not protected(CACHE) or not protected(RECEIPTS.parent):
+        return
+    private(JOBS)
+    private(RECEIPTS)
+    key = f"{actor['boot']}-{actor['pid']}-{actor['ticks']}"
+    job = JOBS / key
+    if operation == "begin":
+        # Discard interrupted observers and package hard links after one day.
+        for old in JOBS.iterdir():
+            if old.is_dir() and time.time() - old.stat().st_mtime > 86400:
+                shutil.rmtree(old)
+        if job.exists() or len(list(JOBS.iterdir())) >= 8:
+            return
+        job.mkdir(mode=0o700)
+        try:
+            packages = {}
+            for i, raw in enumerate(sys.stdin.buffer):
+                if i >= 4096 or len(raw) > 4096:
+                    raise ValueError("package list too long")
+                archive = Path(os.fsdecode(raw.rstrip(b"\n")))
+                name = archive.name.partition("_")[0]
+                if not SAFE_PACKAGE.fullmatch(name) or archive.suffix != ".deb":
+                    continue
+                # Only link regular cache entries. A later worker authenticates a private
+                # snapshot of the bytes. Packages from other filesystems remain ungrouped.
+                if archive.parent.resolve() != CACHE or not stat.S_ISREG(
+                    archive.lstat().st_mode
+                ):
+                    continue
+                dst = f"{i}.deb"
+                os.link(archive, job / dst, follow_symlinks=False)
+                packages[dst] = name
+            atomic(
+                job / "begin",
+                {
+                    "id": uuid.uuid4().hex,
+                    "apt": actor,
+                    "archives": packages,
+                    "dbs": dbs,
+                    "dpkg": object_id(Path("/usr/bin/dpkg").stat()),
+                    "start": time.monotonic_ns(),
+                    "wall": time.time_ns() // 1_000_000,
+                },
+            )
+        except BaseException:
+            shutil.rmtree(job)
+            raise
+    elif job.is_dir() and (job / "begin").exists() and not (job / "end").exists():
+        # Rename out of the APT PID slot. Another batch in the same APT invocation
+        # can begin before this independent, low-priority worker finishes.
+        rid = json.loads((job / "begin").read_bytes())["id"]
+        atomic(
+            job / "end",
+            {"clock": time.monotonic_ns(), "wall": time.time_ns() // 1_000_000},
+        )
+        job.rename(JOBS / rid)
+        subprocess.run(
+            [
+                "/usr/bin/systemctl",
+                "start",
+                "--no-block",
+                f"darkaegis-apt-review@{rid}.service",
+            ],
+            check=True,
+        )
+
+
+def signed_archives(wanted):
+    """Match SHA-256 to Packages bytes authenticated by the distribution's InRelease."""
+    rings = {
+        "debian": "debian-archive-keyring.gpg",
+        "ubuntu": "ubuntu-archive-keyring.gpg",
+    }
+    distro = next(
+        (
+            s.split("=", 1)[1].strip('"')
+            for s in Path("/etc/os-release").read_text().splitlines()
+            if s.startswith("ID=")
+        ),
+        "",
+    )
+    if distro not in rings:
+        return {}
+    directory = Path("/usr/share/keyrings")
+    ring = (directory / rings[distro]).resolve(strict=True)
+    if ring.parent != directory or not protected(ring):
+        return {}
+    found = {}
+    for release in sorted(LISTS.glob("*_InRelease")):
+        if not protected(release):
+            continue
+        with tempfile.TemporaryDirectory() as home:
+            proof = subprocess.run(
+                [
+                    "/usr/bin/gpgv",
+                    "--homedir",
+                    home,
+                    "--keyring",
+                    str(ring),
+                    "--output",
+                    "-",
+                    str(release),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+        if proof.returncode:
+            continue
+        text = proof.stdout.decode()
+        expiry = re.search(r"^Valid-Until: (.+)$", text, re.M)
+        now = datetime.datetime.now(datetime.timezone.utc)
+        date = re.search(r"^Date: (.+)$", text, re.M)
+        if not date or email.utils.parsedate_to_datetime(
+            date[1]
+        ) > now + datetime.timedelta(minutes=10):
+            continue
+        if expiry and email.utils.parsedate_to_datetime(expiry[1]) <= now:
+            continue
+        section = re.search(r"^SHA256:\n((?: [^\n]+\n)+)", text, re.M)
+        if not section:
+            continue
+        for digest, size, name in re.findall(
+            r"^ ([0-9a-f]{64}) +(\d+) +([a-zA-Z0-9.+/_-]+/binary-[a-z0-9-]+/Packages)$",
+            section[1],
+            re.M,
+        ):
+            base = release.name[: -len("InRelease")] + name.replace("/", "_")
+            index = next(
+                (
+                    LISTS / (base + ext)
+                    for ext in ("", ".lz4", ".xz", ".gz", ".zst")
+                    if (LISTS / (base + ext)).is_file()
+                ),
+                None,
+            )
+            if not index or not protected(index) or int(size) > 512 << 20:
+                continue
+            h = hashlib.sha256()
+            read = 0
+            candidates = {}
+            with subprocess.Popen(
+                ["/usr/lib/apt/apt-helper", "cat-file", str(index)],
+                stdout=subprocess.PIPE,
+            ) as child:
+                fields = {}
+                for line in child.stdout:
+                    read += len(line)
+                    if read > int(size):
+                        child.kill()
+                        break
+                    h.update(line)
+                    if line == b"\n":
+                        if fields.get(b"SHA256") in wanted and all(
+                            k in fields
+                            for k in (b"Package", b"Version", b"Architecture")
+                        ):
+                            candidates[fields[b"SHA256"]] = tuple(
+                                fields[k].decode()
+                                for k in (b"Package", b"Version", b"Architecture")
+                            )
+                        fields = {}
+                    elif line.startswith(
+                        (b"Package: ", b"Version: ", b"Architecture: ", b"SHA256: ")
+                    ):
+                        k, v = line.rstrip(b"\n").split(b": ", 1)
+                        fields[k] = v
+                if child.wait() == 0 and read == int(size) and h.hexdigest() == digest:
+                    found.update(candidates)
+            if wanted <= found.keys():
+                return found
+    return found
+
+
+def canonical_member(name):
+    # Only the distribution's merged-/usr lib alias is eligible.
+    if name.startswith("./"):
+        name = name[2:]
+    if (
+        not name
+        or name.startswith("/")
+        or any(c in (".", "..", "") for c in name.split("/"))
+    ):
+        return None
+    if name.startswith("lib/") and os.path.realpath("/lib") == "/usr/lib":
+        name = "usr/" + name
+    return "/" + name
+
+
+def members(archive, paths):
+    result = {}
+    with subprocess.Popen(
+        ["/usr/bin/dpkg-deb", "--fsys-tarfile", f"/proc/self/fd/{archive.fileno()}"],
+        pass_fds=(archive.fileno(),),
+        stdout=subprocess.PIPE,
+    ) as child:
+        with tarfile.open(fileobj=child.stdout, mode="r|") as tar:
+            for entry in tar:
+                path = canonical_member(entry.name)
+                if path not in paths:
+                    continue
+                if (
+                    path in result
+                    or not entry.isfile()
+                    or not 0 <= entry.size <= MAX_MEMBER
+                ):
+                    result[path] = None
+                    continue
+                result[path] = (
+                    hashlib.file_digest(tar.extractfile(entry), "sha256").hexdigest(),
+                    entry.uid,
+                    entry.gid,
+                    entry.mode & 0o7777,
+                )
+        if child.wait():
+            return {}
+    return result
+
+
+def process_key(p):
+    birth = p.get("start_time_monotonic_ns")
+    if not birth or not p.get("pid") or p.get("generation_domain") != EXACT:
+        return None
+    return (p["pid"], int(birth), EXACT)
+
+
+def events(db, boot, actor):
+    return (
+        json.loads(r[0])["event"]
+        for r in db.execute(
+            "SELECT e.body FROM subjects s JOIN events e ON e.sequence=s.sequence WHERE s.boot=? "
+            "AND s.domain=? AND s.pid=? AND s.birth=? ORDER BY s.sequence LIMIT 100001",
+            (boot, EXACT, actor[0], str(actor[1])),
+        )
+    )
+
+
+def anchored(history, begin, end, alerts):
+    boot = begin["apt"]["boot"]
+    actors = {}
+    for alert in alerts:
+        ctx = alert.get("file_context")
+        if (
+            not ctx
+            or ctx["boot_session_id"] != boot
+            or alert.get("test")
+            or alert["rule_id"] not in RULES
+        ):
+            continue
+        exe = ctx.get("observed_execution") or {}
+        parent = exe.get("parent") or {}
+        if (
+            parent.get("pid") != begin["apt"]["pid"]
+            or parent.get("generation_domain") != EXACT
+            or int(parent.get("start_time_monotonic_ns") or 0)
+            * CLOCK_TICKS
+            // 1_000_000_000
+            != begin["apt"]["ticks"]
+        ):
+            continue
+        key = process_key(ctx["process"])
+        if key and ctx["process"] == exe.get("process"):
+            actors.setdefault(key, []).append(alert)
+    results = []
+    for actor, findings in actors.items():
+        by_id = {}
+        for i, e in enumerate(events(history, boot, actor)):
+            if i == 100000:
+                by_id.clear()
+                break
+            if e.get("process") and process_key(e["process"]) == actor:
+                by_id[e["event_id"]] = e
+        for a in findings:
+            ctx = a["file_context"]
+            execution = ctx["observed_execution"]
+            ex = by_id.get(execution["event_id"])
+            if (
+                not ex
+                or ex["parent"] != execution["parent"]
+                or not begin["start"]
+                <= int(ex["timestamp"]["source_monotonic_ns"])
+                <= end["clock"]
+                or not ex.get("user")
+                or ex["user"]["user_id"] != "0"
+            ):
+                continue
+            source = by_id.get(a["event_id"])
+            if (
+                not source
+                or source["path"] != ctx["path"]
+                or a["event_id"] != ctx["trigger_event_id"]
+            ):
+                continue
+            path = path_text(ctx["path"])
+            obj = [int(ctx["device_id"] or 0), int(ctx["inode"] or 0)]
+            results.append((a, by_id, execution["event_id"], path, obj))
+    return results
+
+
+def rename_anchors(records, begin, end):
+    anchors = {}
+    for m in records.values():
+        if (
+            m.get("mutation", {}).get("operation") != "rename"
+            or m["execution"]["state"] != "exact"
+            or not begin["start"]
+            <= int(m["entry_monotonic_ns"])
+            <= int(m["timestamp"]["source_monotonic_ns"])
+            <= end["clock"]
+            or kernel_object(m["executable_file"]) != begin["dpkg"]
+            or m["entry_credentials"] != m["completion_credentials"]
+            or any(m["completion_credentials"].values())
+        ):
+            continue
+        path = path_text(m["path"])
+        if not path:
+            continue
+        key = (m["execution"]["event_id"], *kernel_object(m["file"]), path)
+        anchors[key] = None if key in anchors else m
+    return anchors
+
+
+def associated(candidates, begin, end):
+    cache = {}
+    output = []
+    for alert, records, exec_id, path, obj in candidates:
+        if id(records) not in cache:
+            cache[id(records)] = rename_anchors(records, begin, end)
+        lookup = cache[id(records)]
+        ctx = alert["file_context"]
+        src = records[alert["event_id"]]
+        anchor = lookup.get((exec_id, *obj, path))
+        if anchor and src["event_id"] == anchor["event_id"]:
+            output.append(
+                (alert, path, "approved_observation", obj, anchor["event_id"])
+            )
+        elif (
+            anchor
+            and src.get("operation") in ("content_modified", "created")
+            and ctx["operation"] == src["operation"]
+        ):
+            meta = src.get("platform", {}).get("metadata", {})
+            if [meta.get("device_id"), meta.get("inode")] == obj:
+                output.append(
+                    (alert, path, "related_notification", obj, anchor["event_id"])
+                )
+        elif (
+            src.get("mutation", {}).get("operation") == "write"
+            and src["execution"].get("event_id") == exec_id
+        ):
+            # Associate a staging write only with the exact subsequent source name, directory and object.
+            pairs = [
+                (target, m)
+                for (ex, dev, ino, target), m in lookup.items()
+                if m
+                and ex == exec_id
+                and [dev, ino] == obj
+                and kernel_object(src["file"]) == obj
+                and src["directory"] == m["mutation"]["previous"]["directory"]
+                and path
+                == str(
+                    PurePosixPath(target).parent
+                    / path_text(m["mutation"]["previous"]["name"])
+                )
+                and begin["start"]
+                <= int(src["entry_monotonic_ns"])
+                <= int(src["timestamp"]["source_monotonic_ns"])
+                < int(m["entry_monotonic_ns"])
+                and src["entry_credentials"]
+                == src["completion_credentials"]
+                == m["completion_credentials"]
+                and src["namespaces"] == m["namespaces"]
+                and src["executable_file"] == m["executable_file"]
+            ]
+            if len(pairs) == 1:
+                output.append(
+                    (
+                        alert,
+                        pairs[0][0],
+                        "approved_observation",
+                        obj,
+                        pairs[0][1]["event_id"],
+                    )
+                )
+    return output
+
+
+def verify_files(job, archives, paths):
+    if not paths:
+        return {}
+    # dpkg ownership only prioritizes archive work. The signed index, archive member
+    # and installed file below independently authenticate each displayed replacement.
+    owners = set()
+    ordered = sorted(paths)
+    for i in range(0, len(ordered), 128):
+        part = ordered[i : i + 128]
+        aliases = [p[4:] for p in part if p.startswith("/usr/lib/")]
+        query = subprocess.run(
+            ["/usr/bin/dpkg-query", "-S", "--", *part, *aliases],
+            capture_output=True,
+            text=True,
+        )
+        for line in query.stdout.splitlines():
+            name = line.split(":", 1)[0]
+            if SAFE_PACKAGE.fullmatch(name):
+                owners.add(name)
+    archived = {}
+    with contextlib.ExitStack() as stack:
+        for slot, pkg in archives.items():
+            if pkg not in owners:
+                continue
+            f = stack.enter_context(tempfile.TemporaryFile(dir=job))
+            total = 0
+            h = hashlib.sha256()
+            with (job / slot).open("rb") as src:
+                for block in iter(lambda: src.read(1 << 20), b""):
+                    total += len(block)
+                    if total > MAX_ARCHIVE:
+                        break
+                    h.update(block)
+                    f.write(block)
+            if total <= MAX_ARCHIVE:
+                f.flush()
+                f.seek(0)
+                archived[h.hexdigest().encode()] = (f, pkg)
+        trusted = signed_archives(archived.keys()) if archived else {}
+        verified = {}
+        for sha, (f, pkg) in archived.items():
+            if sha not in trusted or trusted[sha][0] != pkg:
+                continue
+            for path, ref in members(f, paths).items():
+                if path in verified or not ref:
+                    verified[path] = None
+                    continue
+                try:
+                    if not protected(Path(path).parent):
+                        continue
+                    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    with os.fdopen(fd, "rb") as installed:
+                        before = os.fstat(fd)
+                        if (
+                            not stat.S_ISREG(before.st_mode)
+                            or before.st_size > MAX_MEMBER
+                        ):
+                            continue
+                        check = (
+                            hashlib.file_digest(installed, "sha256").hexdigest(),
+                            before.st_uid,
+                            before.st_gid,
+                            stat.S_IMODE(before.st_mode),
+                        )
+                        after = os.fstat(fd)
+                        if (
+                            check == ref
+                            and before.st_ctime_ns == after.st_ctime_ns
+                            and object_id(before) == object_id(os.lstat(path))
+                        ):
+                            verified[path] = (
+                                trusted[sha],
+                                object_id(after),
+                                sha.decode(),
+                                ref[0],
+                            )
+                except OSError:
+                    continue
+    return verified
+
+
+def review(rid):
+    if not re.fullmatch("[0-9a-f]{32}", rid):
+        raise ValueError("invalid transaction ID")
+    job = JOBS / rid
+    try:
+        begin = json.loads((job / "begin").read_bytes())
+        end = json.loads((job / "end").read_bytes())
+        if (
+            begin["id"] != rid
+            or begin["apt"]["boot"] != BOOT.read_text().strip()
+            or end["wall"] < begin["wall"]
+        ):
+            return
+        time.sleep(2)  # Allow the local history writer to commit its last batch.
+        with contextlib.ExitStack() as stack:
+            dbs = []
+            for name in begin["dbs"]:
+                path = Path(name)
+                if not protected(path):
+                    return
+                dbs.append(
+                    stack.enter_context(
+                        contextlib.closing(
+                            sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+                        )
+                    )
+                )
+            query = "SELECT alert_json FROM alerts WHERE timestamp_unix_ms BETWEEN ? AND ? ORDER BY timestamp_unix_ms LIMIT ?"
+            alerts = [
+                json.loads(row[0])
+                for row in dbs[0].execute(
+                    query, (begin["wall"], end["wall"] + 2000, MAX_ALERTS + 1)
+                )
+            ]
+            if len(alerts) > MAX_ALERTS:
+                return
+            changes = associated(anchored(dbs[1], begin, end, alerts), begin, end)
+        verified = verify_files(
+            job, begin["archives"], {path for _, path, _, _, _ in changes}
+        )
+        rows = []
+        for a, path, role, obj, anchor in changes:
+            proof = verified.get(path)
+            if not proof or proof[1] != obj:
+                continue
+            ctx = a["file_context"]
+            package, version, arch = proof[0]
+            rows.append(
+                {
+                    "package": package,
+                    "version": version,
+                    "architecture": arch,
+                    "archive_sha256": proof[2],
+                    "target": path,
+                    "anchor_event_id": anchor,
+                    "member_sha256": proof[3],
+                    "role": role,
+                    "finding": {
+                        "alert_id": a["alert_id"],
+                        "event_id": a["event_id"],
+                        "timestamp_unix_ms": a["timestamp_unix_ms"],
+                        "rule_id": a["rule_id"],
+                        "severity": a["severity"],
+                        "boot_session_id": ctx["boot_session_id"],
+                        "process": ctx["process"],
+                        "operation": ctx["operation"],
+                        "path": ctx["path"],
+                        "device": ctx["device_id"],
+                        "inode": ctx["inode"],
+                        "observed_exec": ctx["observed_execution"]["event_id"],
+                    },
+                }
+            )
+        if rows:
+            receipt = {
+                "schema_version": 1,
+                "id": rid,
+                "machine_id_sha256": hashlib.sha256(
+                    Path("/etc/machine-id").read_bytes()
+                ).hexdigest(),
+                "rows": rows,
+            }
+            atomic(RECEIPTS / (rid + ".json"), receipt)
+            for old in sorted(
+                RECEIPTS.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True
+            )[32:]:
+                old.unlink(missing_ok=True)
+        print(
+            f"Package review: {len(alerts)} findings, {len(changes)} matched observations, {len(rows)} verified package findings."
+        )
+    finally:
+        shutil.rmtree(job, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    if os.geteuid() != 0:
+        raise SystemExit(1)
+    if sys.argv[1:] in (["begin"], ["finish"]):
+        hooks(sys.argv[1])
+    elif (
+        len(sys.argv) == 3
+        and sys.argv[1] == "cleanup"
+        and re.fullmatch("[0-9a-f]{32}", sys.argv[2])
+    ):
+        shutil.rmtree(JOBS / sys.argv[2], ignore_errors=True)
+    elif len(sys.argv) == 3 and sys.argv[1] == "review":
+        review(sys.argv[2])
+    else:
+        raise SystemExit(2)

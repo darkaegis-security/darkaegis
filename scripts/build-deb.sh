@@ -4,7 +4,7 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
-version=0.0.1~eval2
+version=0.0.1~eval3~rc1
 arch=$(dpkg --print-architecture)
 if [[ $arch != amd64 || $(uname -m) != x86_64 ]]; then
     echo "The evaluation package currently targets native Debian/Ubuntu amd64." >&2
@@ -48,6 +48,9 @@ build_object ebpf/identity-source/task_birth_source.bpf.c darkaegis-task-birth.b
 build_object ebpf/file-actor/file_actor.bpf.c darkaegis-file-actor.bpf.o
 build_object ebpf/exec-source/interpreter_evidence.bpf.c darkaegis-interpreter-evidence.bpf.o
 build_object ebpf/exec-source/persistence_mutation.bpf.c darkaegis-persistence-mutation.bpf.o
+install -Dm 0755 packaging/apt/apt-review "$tree/usr/lib/darkaegis/apt-review"
+install -Dm 0644 packaging/apt/80darkaegis-review "$tree/etc/apt/apt.conf.d/80darkaegis-review"
+install -Dm 0644 packaging/apt/darkaegis-apt-review@.service "$tree/usr/lib/systemd/system/darkaegis-apt-review@.service"
 install -Dm 0644 packaging/darkaegis.toml "$tree/etc/darkaegis/darkaegis.toml"
 install -Dm 0644 packaging/systemd/darkaegis-agent.service "$tree/usr/lib/systemd/system/darkaegis-agent.service"
 install -m 0644 README.md LICENSE.md PERSONAL-USE-GRANT.md "$docs/"
@@ -67,10 +70,11 @@ Version: $version
 Architecture: amd64
 Maintainer: DarkAegis <darkaegis-security@users.noreply.github.com>
 Depends: libc6 (>= $glibc), libgcc-s1, systemd, init-system-helpers
+Recommends: python3 (>= 3.11), gpgv
 Description: DarkAegis local Linux security agent and operator console
  Collects selected host metadata and exposes local rule findings to dactl.
 EOF
-echo /etc/darkaegis/darkaegis.toml > "$tree/DEBIAN/conffiles"
+printf '%s\n' /etc/darkaegis/darkaegis.toml /etc/apt/apt.conf.d/80darkaegis-review > "$tree/DEBIAN/conffiles"
 for script in postinst prerm postrm; do
     install -m 0755 "packaging/deb/$script" "$tree/DEBIAN/$script"
 done

@@ -54,7 +54,7 @@ LLVM_PREFIX=/usr/lib/llvm-21 PATH="/usr/lib/llvm-21/bin:$PATH" cargo install bpf
 ### Install and start the agent
 
 ```sh
-sudo apt install ./target/packages/darkaegis-agent_0.0.1~eval2_amd64.deb
+sudo apt install ./target/packages/darkaegis-agent_0.0.1~eval3~rc1_amd64.deb
 sudo dactl config check --config /etc/darkaegis/darkaegis.toml
 ```
 

@@ -23,6 +23,14 @@ The test command emits a labeled diagnostic and returns its alert ID. Press **2*
 
 Use the arrows or **j** and **k** to move, **Esc** to return one level, **?** or **F1** for key bindings, and **q** to quit. The footer shows actions for your current view.
 
+## Review an APT update
+
+On Debian and Ubuntu, the Alerts view can show **Package maintenance** as one entry for an ordinary APT transaction. Press **Enter** or **z** to expand the original findings. The preview lists the packages, versions and installed paths. Open an individual finding to inspect its original rule, severity and process evidence.
+
+This requires the packaged APT observer, Python 3.11 or newer, `gpgv`, the distribution archive keyring, and both local alert and event history. Enable exact process identity, executable image telemetry, and persistence evidence for the directories and cgroups where you want to observe the updater. An APT invocation outside those selections can leave individual alerts in the queue. The observer works offline after APT has obtained its inputs.
+
+After APT runs, a local worker checks the exact updater execution, completed file replacement, installed file and corresponding member of an archive authenticated by the distribution. An unrelated writer, a missing observation or a file that differs from the package stays separate. Verification does not acknowledge an alert or change prevention policy. Use `dactl alerts history` to retrieve originals. The latest 32 local review receipts are kept under `/var/lib/darkaegis/apt-review/`.
+
 ## Follow a finding
 
 Suppose **Execution from temporary path** appears in the queue. An installer may legitimately run there. To decide what happened, start with the reported path, then identify the caller and the activity around it.

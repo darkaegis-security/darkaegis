@@ -11,6 +11,8 @@ pub(crate) struct Annotation {
     pub(crate) label: String,
     pub(crate) finding: MaintenanceFinding,
     pub(crate) role: MaintenanceMemberRole,
+    pub(crate) package_file: Option<String>,
+    pub(crate) earliest_ms: u64,
 }
 impl Annotation {
     pub(crate) fn matches(&self, row: &RecentAlertSummary) -> bool {
@@ -48,7 +50,10 @@ pub(crate) fn annotations() -> Arc<HashMap<String, Annotation>> {
     }
     c.checked = Instant::now();
     let root = Path::new(ROOT).join("records");
-    let stamp = signature(&root);
+    let apt = Path::new("/var/lib/darkaegis/apt-review");
+    let old = signature(&root, MAX_RECORD);
+    let new = signature(apt, package::APT_RECEIPT_BYTES);
+    let stamp = (old.is_some() || new.is_some()).then(|| format!("{old:?}/{new:?}"));
     if stamp == c.stamp {
         return c.rows.clone();
     }
@@ -57,10 +62,22 @@ pub(crate) fn annotations() -> Arc<HashMap<String, Annotation>> {
         c.rows = Arc::new(HashMap::new());
         return c.rows.clone();
     }
-    c.rows = Arc::new(read(&root).unwrap_or_default());
+    let mut rows = if old.is_some() {
+        read(&root).unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+    if new.is_some() {
+        let observed = read_apt(apt).unwrap_or_default();
+        for (id, row) in observed {
+            // Explicit approval remains distinguishable from ordinary APT evidence.
+            rows.entry(id).or_insert(row);
+        }
+    }
+    c.rows = Arc::new(rows);
     c.rows.clone()
 }
-fn signature(root: &Path) -> Option<String> {
+fn signature(root: &Path, max_bytes: usize) -> Option<String> {
     let m = fs::symlink_metadata(root).ok()?;
     if !m.is_dir() || m.uid() != 0 || m.mode() & 0o077 != 0 {
         return None;
@@ -72,7 +89,7 @@ fn signature(root: &Path) -> Option<String> {
         }
         let e = entry.ok()?;
         let m = fs::symlink_metadata(e.path()).ok()?;
-        if !m.is_file() || m.uid() != 0 || m.mode() & 0o077 != 0 || m.len() > MAX_RECORD as u64 {
+        if !m.is_file() || m.uid() != 0 || m.mode() & 0o077 != 0 || m.len() > max_bytes as u64 {
             return None;
         }
         stamps.push((
@@ -140,6 +157,8 @@ fn read(root: &Path) -> Result<HashMap<String, Annotation>, String> {
                     label: format!("Approved maintenance · {packages}"),
                     finding: finding.clone(),
                     role: member.role,
+                    package_file: None,
+                    earliest_ms: 0,
                 },
             );
         }
@@ -149,6 +168,103 @@ fn read(root: &Path) -> Result<HashMap<String, Annotation>, String> {
     }
     Ok(rows)
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AptReceipt {
+    schema_version: u8,
+    id: String,
+    machine_id_sha256: String,
+    rows: Vec<AptMember>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AptMember {
+    finding: MaintenanceFinding,
+    role: MaintenanceMemberRole,
+    package: String,
+    version: String,
+    architecture: String,
+    target: String,
+    archive_sha256: String,
+    #[serde(default)]
+    anchor_event_id: Option<String>,
+    #[serde(default)]
+    member_sha256: Option<String>,
+}
+
+fn read_apt(root: &Path) -> Result<HashMap<String, Annotation>, String> {
+    package::protected_directory(root).map_err(|e| e.to_string())?;
+    let host =
+        package::protected_sha256(Path::new("/etc/machine-id")).map_err(|e| e.to_string())?;
+    let mut rows = HashMap::new();
+    let mut duplicates = std::collections::HashSet::new();
+    for entry in fs::read_dir(root).map_err(|e| e.to_string())?.take(32) {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        let Ok(bytes) = package::read_apt_receipt(&path) else {
+            continue;
+        };
+        let Ok(r) = serde_json::from_slice::<AptReceipt>(&bytes) else {
+            continue;
+        };
+        if r.schema_version != 1
+            || r.machine_id_sha256 != host
+            || r.id.len() != 32
+            || !r.id.bytes().all(|b| b.is_ascii_hexdigit())
+            || r.rows.is_empty()
+            || r.rows.len() > 4096
+            || path.file_name() != Some(std::ffi::OsStr::new(&format!("{}.json", r.id)))
+        {
+            continue;
+        }
+        let packages: std::collections::BTreeSet<_> =
+            r.rows.iter().map(|m| m.package.as_str()).collect();
+        let label = format!(
+            "Package maintenance · {}",
+            packages.into_iter().collect::<Vec<_>>().join(", ")
+        );
+        let earliest_ms = r
+            .rows
+            .iter()
+            .map(|m| m.finding.timestamp_unix_ms)
+            .min()
+            .unwrap_or(0);
+        for m in r.rows {
+            if !Path::new(&m.target).is_absolute()
+                || m.target.chars().any(char::is_control)
+                || m.anchor_event_id
+                    .as_ref()
+                    .is_some_and(|id| !id.starts_with("mutation:"))
+                || m.member_sha256
+                    .as_ref()
+                    .is_some_and(|s| s.len() != 64 || !s.bytes().all(|v| v.is_ascii_hexdigit()))
+                || m.archive_sha256.len() != 64
+                || !m.archive_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                continue;
+            }
+            let id = m.finding.alert_id.clone();
+            let annotation = Annotation {
+                transaction: r.id.clone(),
+                label: label.clone(),
+                earliest_ms,
+                package_file: Some(format!(
+                    "{} {} ({}) · {}",
+                    m.package, m.version, m.architecture, m.target
+                )),
+                finding: m.finding,
+                role: m.role,
+            };
+            if rows.insert(id.clone(), annotation).is_some() {
+                duplicates.insert(id);
+            }
+        }
+    }
+    for id in duplicates {
+        rows.remove(&id);
+    }
+    Ok(rows)
+}
+
 pub(crate) fn detail_lines(alert: &darkaegis_events::SecurityAlert) -> Vec<String> {
     let book = annotations();
     let Some(a) = book
@@ -157,6 +273,10 @@ pub(crate) fn detail_lines(alert: &darkaegis_events::SecurityAlert) -> Vec<Strin
     else {
         return vec![];
     };
+    if let Some(file) = &a.package_file {
+        return vec![a.label.clone(), file.clone(), format!("APT transaction {}", a.transaction),
+            "The installed file matched the authenticated package. Individual alerts and their severities are retained.".into()];
+    }
     vec![
         a.label.clone(),
         format!(

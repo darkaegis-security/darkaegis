@@ -53,8 +53,14 @@ pub(super) fn repeats(rows: &[RecentAlertSummary]) -> Vec<Repeat<'_>> {
         members.sort_by(|a, b| {
             (a.timestamp_unix_ms, &a.alert_id).cmp(&(b.timestamp_unix_ms, &b.alert_id))
         });
-        for chunk in members.chunks(darkaegis_events::FILE_ALERT_ACTIVITY_MAX_MEMBERS) {
-            if chunk.len() < 2 {
+        let package = maintenance.contains_key(&key);
+        let size = if package {
+            members.len()
+        } else {
+            darkaegis_events::FILE_ALERT_ACTIVITY_MAX_MEMBERS
+        };
+        for chunk in members.chunks(size) {
+            if chunk.len() < 2 && !package {
                 continue;
             }
             let rank = |s| match s {

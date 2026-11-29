@@ -264,9 +264,29 @@ pub(super) struct AlertPage {
     pub retention: AlertRetention,
 }
 
-fn apply_repeat_view(page: &mut AlertPage, grouped: bool, order: AlertOrder) {
+fn apply_repeat_view(
+    page: &mut AlertPage,
+    grouped: bool,
+    order: AlertOrder,
+    package: Option<&str>,
+) {
     if page.original.is_empty() {
         page.original = page.rows.clone();
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(id) = package {
+        let book = crate::maintenance_transaction::presentation::annotations();
+        page.rows = page
+            .original
+            .iter()
+            .filter(|row| {
+                book.get(&row.alert_id)
+                    .is_some_and(|a| a.transaction == id && a.matches(row))
+            })
+            .cloned()
+            .collect();
+        order.sort(&mut page.rows);
+        return;
     }
     page.rows = super::file_activity::visible_rows(&page.original, grouped);
     order.sort(&mut page.rows);
@@ -274,6 +294,7 @@ fn apply_repeat_view(page: &mut AlertPage, grouped: bool, order: AlertOrder) {
 
 struct ReturnLocation {
     group_file_repeats: bool,
+    package_group: Option<String>,
     view: View,
     source: AlertSource,
     order: AlertOrder,
@@ -625,9 +646,26 @@ pub(super) fn query_cancellable(
             let mut scope = None;
             let mut retention = None;
             let mut next = None;
-            while rows.len() < usize::from(*limit) {
-                let batch =
-                    (*limit - u16::try_from(rows.len()).unwrap_or(*limit)).min(ALERT_FETCH_SIZE);
+            #[cfg(target_os = "linux")]
+            let annotations = crate::maintenance_transaction::presentation::annotations();
+            let mut through = None::<u64>;
+            // Carry known package observations across the four-record IPC batches.
+            // Keep every intervening original and the agent's real paging cursor.
+            loop {
+                let remaining = usize::from(*limit).saturating_sub(rows.len());
+                if remaining == 0
+                    && (rows.len() >= 4096
+                        || !through.is_some_and(|oldest| {
+                            rows.last().is_some_and(|r| r.timestamp_unix_ms >= oldest)
+                        }))
+                {
+                    break;
+                }
+                let batch = if remaining == 0 {
+                    ALERT_FETCH_SIZE
+                } else {
+                    (remaining as u16).min(ALERT_FETCH_SIZE)
+                };
                 let (received, following, current_scope, current_retention) = match source {
                     AlertSource::Summaries => {
                         let response = client::list_alerts(
@@ -720,6 +758,15 @@ pub(super) fn query_cancellable(
                 }
                 scope.get_or_insert(current_scope);
                 retention.get_or_insert(current_retention);
+                #[cfg(target_os = "linux")]
+                for row in &received {
+                    if let Some(a) = annotations
+                        .get(&row.alert_id)
+                        .filter(|a| a.package_file.is_some() && a.matches(row))
+                    {
+                        through = Some(through.map_or(a.earliest_ms, |old| old.min(a.earliest_ms)));
+                    }
+                }
                 rows.extend(received);
                 next = following;
                 if next.is_none() {
@@ -1014,6 +1061,7 @@ pub(super) struct App {
     priority_marker: Option<PriorityMarker>,
     pub alerts: Option<AlertPage>,
     pub group_file_repeats: bool,
+    pub package_group: Option<String>,
     pub detail: Option<Box<AlertDetailResponse>>,
     pub package_evidence_lines: Vec<String>,
     pub fault_evidence_id: Option<String>,
@@ -1100,6 +1148,7 @@ impl App {
             priority_marker: None,
             alerts: None,
             group_file_repeats: true,
+            package_group: None,
             detail: None,
             package_evidence_lines: Vec::new(),
             fault_evidence_id: None,
@@ -1330,7 +1379,12 @@ impl App {
                     .as_ref()
                     .and_then(|page| page.rows.get(self.selected))
                     .map(|row| row.alert_id.clone());
-                apply_repeat_view(&mut page, self.group_file_repeats, self.order);
+                apply_repeat_view(
+                    &mut page,
+                    self.group_file_repeats,
+                    self.order,
+                    self.package_group.as_deref(),
+                );
                 self.selected = previous
                     .and_then(|id| page.rows.iter().position(|row| row.alert_id == id))
                     .unwrap_or(0);
@@ -1603,6 +1657,7 @@ impl App {
     }
 
     fn reset_alerts(&mut self) {
+        self.package_group = None;
         self.before = None;
         self.back.clear();
         self.alerts = None;
@@ -2414,6 +2469,37 @@ impl App {
                 self.fault_evidence = None;
                 self.changed();
             }
+            KeyCode::Esc | KeyCode::Char('z')
+                if self.view == View::Alerts
+                    && self.package_group.is_some()
+                    && self.detail_id.is_none() =>
+            {
+                let selected = self.package_group.take();
+                if let Some(page) = self.alerts.as_mut() {
+                    apply_repeat_view(page, self.group_file_repeats, self.order, None);
+                    #[cfg(target_os = "linux")]
+                    {
+                        let book = crate::maintenance_transaction::presentation::annotations();
+                        self.selected = page
+                            .rows
+                            .iter()
+                            .position(|r| {
+                                book.get(&r.alert_id).is_some_and(|a| {
+                                    Some(&a.transaction) == selected.as_ref() && a.matches(r)
+                                })
+                            })
+                            .unwrap_or(0);
+                    }
+                }
+                self.note = None;
+            }
+            KeyCode::Char('n' | 'p')
+                if self.view == View::Alerts
+                    && self.package_group.is_some()
+                    && self.detail_id.is_none() =>
+            {
+                self.note = Some("Esc returns to the alert queue.".into());
+            }
             KeyCode::Esc if self.related_return.is_some() => {
                 self.return_from_related_alerts();
             }
@@ -2522,11 +2608,30 @@ impl App {
                 self.changed();
             }
             KeyCode::Enter if self.view == View::Alerts && self.detail_id.is_none() => {
-                if let Some(row) = self
-                    .alerts
-                    .as_ref()
-                    .and_then(|page| page.rows.get(self.selected))
-                {
+                if let Some(page) = self.alerts.as_mut() {
+                    let Some(row) = page.rows.get(self.selected) else {
+                        return false;
+                    };
+                    #[cfg(target_os = "linux")]
+                    if self.group_file_repeats && self.package_group.is_none() {
+                        if let Some(a) = crate::maintenance_transaction::presentation::annotations()
+                            .get(&row.alert_id)
+                            .filter(|a| a.package_file.is_some() && a.matches(row))
+                        {
+                            self.package_group = Some(a.transaction.clone());
+                            let id = row.alert_id.clone();
+                            apply_repeat_view(
+                                page,
+                                false,
+                                self.order,
+                                self.package_group.as_deref(),
+                            );
+                            self.selected =
+                                page.rows.iter().position(|r| r.alert_id == id).unwrap_or(0);
+                            self.note=Some("Package findings expanded. Enter opens a finding; Esc returns to the queue.".into());
+                            return false;
+                        }
+                    }
                     self.detail_id = Some(row.alert_id.clone());
                     self.detail_section = DetailSection::All;
                     self.detail = None;
@@ -2598,7 +2703,12 @@ impl App {
                 self.group_file_repeats = !self.group_file_repeats;
                 if let Some(page) = &mut self.alerts {
                     let selected = page.rows.get(self.selected).cloned();
-                    apply_repeat_view(page, self.group_file_repeats, self.order);
+                    apply_repeat_view(
+                        page,
+                        self.group_file_repeats,
+                        self.order,
+                        self.package_group.as_deref(),
+                    );
                     self.selected = selected
                         .and_then(|old| {
                             page.rows
@@ -2771,6 +2881,7 @@ impl App {
         }
         self.related_return = Some(Box::new(ReturnLocation {
             group_file_repeats: self.group_file_repeats,
+            package_group: self.package_group.take(),
             view: self.view,
             source: self.source,
             order: self.order,
@@ -2817,6 +2928,7 @@ impl App {
         self.source = saved.source;
         self.order = saved.order;
         self.group_file_repeats = saved.group_file_repeats;
+        self.package_group = saved.package_group;
         self.severity = saved.severity;
         self.rule = saved.rule;
         self.process = saved.process;

@@ -237,6 +237,13 @@ pub fn load_plan(path: &Path) -> Result<Plan> {
 pub fn read_protected(path: &Path, maximum: u64) -> Result<Vec<u8>> {
     io::read(path, maximum.min(65536))
 }
+/// Largest protected ordinary APT receipt the operator console accepts.
+pub const APT_RECEIPT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Read a multi-package APT receipt using the same owner and stable-file checks as a single finding.
+pub fn read_apt_receipt(path: &Path) -> Result<Vec<u8>> {
+    io::read(path, APT_RECEIPT_BYTES as u64)
+}
 /// SHA-256 of a bounded protected host identity, never the identity bytes.
 pub fn protected_sha256(path: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};

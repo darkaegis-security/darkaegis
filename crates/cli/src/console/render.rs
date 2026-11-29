@@ -2879,7 +2879,7 @@ fn alerts(frame: &mut Frame, area: Rect, app: &App, colors: bool) {
                     tone(Tone::Muted, colors),
                 );
                 let rule = Span::styled(
-                    safe(if app.group_file_repeats {
+                    safe(if app.group_file_repeats && app.package_group.is_none() {
                         repeat_groups
                             .iter()
                             .find(|g| g.members.iter().any(|a| a.alert_id == row.alert_id))
@@ -2910,7 +2910,9 @@ fn alerts(frame: &mut Frame, area: Rect, app: &App, colors: bool) {
         .alerts
         .as_ref()
         .map_or("SCOPE PENDING", |page| page.retention.label());
-    let title = if app.showing_related_alerts() {
+    let title = if app.package_group.is_some() {
+        format!("Package findings · {retention}")
+    } else if app.showing_related_alerts() {
         format!("Related alerts · {retention}")
     } else {
         format!("Alert inbox · {retention}")
@@ -2985,10 +2987,48 @@ fn alerts(frame: &mut Frame, area: Rect, app: &App, colors: bool) {
                     .map(|a| a.timestamp_unix_ms)
                     .max()
                     .unwrap_or(0);
-                lines.extend([format!("REPEATED FILE CHANGE · {} findings on this loaded page",group.members.len()),
+                if let Some(label) = &group.maintenance {
+                    lines.push(format!(
+                        "{label} · {} original findings",
+                        group.members.len()
+                    ));
+                    #[cfg(target_os = "linux")]
+                    {
+                        let book = crate::maintenance_transaction::presentation::annotations();
+                        let files: std::collections::BTreeSet<_> = group
+                            .members
+                            .iter()
+                            .filter_map(|m| {
+                                book.get(&m.alert_id)
+                                    .and_then(|a| a.package_file.as_deref())
+                            })
+                            .collect();
+                        if app.group_file_repeats && app.package_group.is_none() {
+                            lines.extend(files.into_iter().map(safe));
+                        } else if let Some(file) = book
+                            .get(&row.alert_id)
+                            .and_then(|a| a.package_file.as_deref())
+                        {
+                            lines.push(safe(file));
+                        }
+                    }
+                    lines.push(
+                        if app.group_file_repeats
+                            && app.package_group.is_none()
+                            && label.starts_with("Package maintenance")
+                        {
+                            "Enter expands package findings. z toggles original findings."
+                        } else {
+                            "Enter opens the selected finding. z toggles original findings."
+                        }
+                        .into(),
+                    );
+                } else {
+                    lines.extend([format!("REPEATED FILE CHANGE · {} findings on this loaded page",group.members.len()),
                     format!("First {} | Last {}",timestamp::local_datetime(first),timestamp::local_datetime(last)),
                     "Same observed execution and file object within a five-minute bucket; package transaction unverified.".into(),
                     "z expands/groups originals; Enter opens the selected original finding. Rate-limited findings are excluded.".into(),String::new()]);
+                }
             }
             let related_count = exact_process_key(row)
                 .and_then(|key| process_counts.get(&key).copied())
