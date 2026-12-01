@@ -29,6 +29,12 @@ On Debian and Ubuntu, the Alerts view can show **Package maintenance** as one en
 
 This requires the packaged APT observer, Python 3.11 or newer, `gpgv`, the distribution archive keyring, and both local alert and event history. Enable exact process identity, executable image telemetry, and persistence evidence for the directories and cgroups where you want to observe the updater. An APT invocation outside those selections can leave individual alerts in the queue. The observer works offline after APT has obtained its inputs.
 
+Two additional selections cover common distribution upgrades.
+
+- For Ubuntu’s stock upgrade timer, select `/sys/fs/cgroup/system.slice/apt-daily-upgrade.service` in both `telemetry.interpreter_evidence.cgroup_paths` and `telemetry.persistence_evidence.cgroup_paths`. Enable the interpreter collector and `kernel_script_launches`, keep `explicit_input_reads` off, and leave persistence cgroup recovery enabled. The agent can start while the timer is idle. Each activation gets its own cgroup identity. After the updater exits, verified package changes appear together.
+- For high-volume unattended upgrades, set `telemetry.interpreter_evidence.process_capacity = 4096` to allow for recently exited workers. Check `dactl status --json` for collector health. Automatic interpreter scope renewal covers root-managed service directories directly under `system.slice` with names up to 126 bytes in launch-only mode. Other selections and explicit input reads use the cgroup identity pinned at agent startup.
+- If an upgrade replaces dpkg itself, include `/usr/bin/dpkg` in `telemetry.persistence_evidence.files`. The observer can then verify the old executable replaced that path and the new file matches the signed dpkg package before attributing subsequent changes.
+
 After APT runs, a local worker checks the exact updater execution, completed file replacement, installed file and corresponding member of an archive authenticated by the distribution. An unrelated writer, a missing observation or a file that differs from the package stays separate. Verification does not acknowledge an alert or change prevention policy. Use `dactl alerts history` to retrieve originals. The latest 32 local review receipts are kept under `/var/lib/darkaegis/apt-review/`.
 
 ## Follow a finding

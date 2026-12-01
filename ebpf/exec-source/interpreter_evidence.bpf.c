@@ -7,6 +7,7 @@
 #define DA_PRE_EXEC_TARGET_SOURCE 1
 #define DA_SCRIPT_NAME_SOURCE 1
 #define DA_INPUT_RUNTIME_SCOPE 1
+static __attribute__((always_inline)) int da_scope_enabled(void);
 static __attribute__((always_inline)) int da_scope_selected(unsigned int);
 #include "interpreter_input.bpf.c"
 #include "script_launch.bpf.c"
@@ -19,15 +20,64 @@ struct runtime_key {u64 inode;u32 major;u32 minor;u32 mode;u32 reserved;};
 struct executed_key {u64 birth;u64 epoch;};
 struct {__uint(type,BPF_MAP_TYPE_ARRAY);__uint(max_entries,1);__type(key,u32);__type(value,u32);} INTERPRETER_CONTROL SEC(".maps");
 struct {__uint(type,BPF_MAP_TYPE_HASH);__uint(max_entries,8);__type(key,u64);__type(value,u32);} INTERPRETER_SCOPES SEC(".maps");
+/* Protected parent cgroup ID and complete child basename. mkdir runs before
+ * userspace can place the first service process in the new cgroup. */
+struct service_key {u64 parent;char name[128];};
+struct {__uint(type,BPF_MAP_TYPE_HASH);__uint(max_entries,8);__type(key,struct service_key);__type(value,u32);} SERVICE_KEYS SEC(".maps");
+struct kernfs_node___service {u64 id;const char *name;u16 mode;} __attribute__((preserve_access_index));
+struct cgroup___service;
+struct cgroup_subsys_state___service {
+    struct cgroup_subsys_state___service *parent;
+    struct cgroup___service *cgroup;
+} __attribute__((preserve_access_index));
+struct cgroup___service {
+    struct cgroup_subsys_state___service self;
+    struct kernfs_node___service *kn;
+} __attribute__((preserve_access_index));
+static u64 (*const service_uid_gid)(void)=(void *)15;
+SEC("raw_tracepoint/cgroup_mkdir")
+int da_service_mkdir(struct bpf_raw_tracepoint_args *ctx) {
+    struct cgroup___service *group=(void *)ctx->args[0], *parent=0;
+    struct cgroup_subsys_state___service *css=0;
+    struct kernfs_node___service *kn=0,*parent_kn=0;
+    struct service_key key={};const char *name=0;u64 id=0;u16 mode=0;
+    if ((u32)service_uid_gid()!=0 || CORE_READ(css,group,self.parent) || !css ||
+        CORE_READ(parent,css,cgroup) || !parent || CORE_READ(parent_kn,parent,kn) || !parent_kn ||
+        CORE_READ(key.parent,parent_kn,id) || CORE_READ(kn,group,kn) || !kn ||
+        CORE_READ(mode,kn,mode) || (mode&0022) || CORE_READ(name,kn,name) || !name) return 0;
+    long n=input_read_kernel_str(key.name,sizeof(key.name),name);
+    if (n<=1 || n>=sizeof(key.name)) return 0;
+    u32 *slot=bpf_map_lookup_elem(&SERVICE_KEYS,&key);
+    if (slot && !CORE_READ(id,kn,id) && id &&
+        input_map_update(&INTERPRETER_SCOPES,&id,slot,0)) input_loss(0);
+    return 0;
+}
+static __attribute__((always_inline)) int forget_service(struct bpf_raw_tracepoint_args *ctx) {
+    struct cgroup___service *group=(void *)ctx->args[0];
+    struct kernfs_node___service *kn=0;u64 id=0;
+    if (!CORE_READ(kn,group,kn) && kn && !CORE_READ(id,kn,id))
+        input_map_delete(&INTERPRETER_SCOPES,&id);
+    return 0;
+}
+SEC("raw_tracepoint/cgroup_rmdir")
+int da_service_removed(struct bpf_raw_tracepoint_args *ctx) {return forget_service(ctx);}
+SEC("raw_tracepoint/cgroup_rename")
+int da_service_renamed(struct bpf_raw_tracepoint_args *ctx) {return forget_service(ctx);}
 struct {__uint(type,BPF_MAP_TYPE_HASH);__uint(max_entries,2);__type(key,struct runtime_key);__type(value,u32);} INTERPRETER_RUNTIMES SEC(".maps");
 struct {__uint(type,BPF_MAP_TYPE_HASH);__uint(max_entries,4096);__type(key,u32);__type(value,struct executed_key);} INTERPRETER_EXECUTED SEC(".maps");
 struct {__uint(type,BPF_MAP_TYPE_HASH);__uint(max_entries,4096);__type(key,u32);__type(value,u64);} INTERPRETER_OBSERVED SEC(".maps");
 static u64 (*const da_current_cgroup_id)(void)=(void *)80;
-static __attribute__((always_inline)) int da_scope_selected(u32 pid) {
-    (void)pid;u32 zero=0;u32 *control=bpf_map_lookup_elem(&INTERPRETER_CONTROL,&zero);
+static __attribute__((always_inline)) int da_scope_enabled(void) {
+    u32 zero=0;u32 *control=bpf_map_lookup_elem(&INTERPRETER_CONTROL,&zero);
     if (!control || *control!=1) return 0;
     u64 id=da_current_cgroup_id();
-    if (!bpf_map_lookup_elem(&INTERPRETER_SCOPES,&id)) return 0;
+    return bpf_map_lookup_elem(&INTERPRETER_SCOPES,&id) != 0;
+}
+static __attribute__((always_inline)) int da_scope_selected(u32 pid) {
+    if (!da_scope_enabled()) return 0;
+    /* Thread activity can be inspected by its own hook, but only the leader
+     * owns the retirement record keyed by the thread-group ID. */
+    if ((u32)bpf_get_current_pid_tgid() != pid) return 1;
     struct task_struct *task=bpf_get_current_task_btf();u64 birth=0;
     if (!task || CORE_READ(birth,task,start_time) || !birth) {input_loss(0);return 0;}
     if (input_map_update(&INTERPRETER_OBSERVED,&pid,&birth,0)) {input_loss(0);return 0;}

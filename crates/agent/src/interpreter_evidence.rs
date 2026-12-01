@@ -2,7 +2,8 @@
 use darkaegis_events::{
     Event, InterpreterActivityEvent, ProcessExecEvent, ProcessIdentity, ProcessPlatformMetadata,
 };
-use darkaegis_telemetry::linux::interpreter_evidence::InterpreterCandidate;
+use darkaegis_telemetry::linux::interpreter_evidence::{InterpreterCandidate, InterpreterServiceScopes};
+use std::sync::Arc;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
@@ -17,6 +18,7 @@ struct Anchor {
 pub(crate) struct Runtime {
     boot: String,
     scopes: HashSet<u64>,
+    services: Option<Arc<InterpreterServiceScopes>>,
     capacity: usize,
     anchors: HashMap<Key, Anchor>,
     pending: VecDeque<(Instant, InterpreterCandidate)>,
@@ -33,10 +35,13 @@ fn key(event: &ProcessExecEvent) -> Option<Key> {
     Some((event.process.pid, p.task_start_monotonic_ns, p.self_exec_id))
 }
 impl Runtime {
-    pub(crate) fn new(boot: String, scopes: Vec<u64>, capacity: usize) -> Self {
+    pub(crate) fn new(
+        boot: String, scopes: Vec<u64>, services: Option<Arc<InterpreterServiceScopes>>, capacity: usize,
+    ) -> Self {
         Self {
             boot,
             scopes: scopes.into_iter().collect(),
+            services,
             capacity,
             anchors: HashMap::new(),
             pending: VecDeque::new(),
@@ -147,7 +152,9 @@ impl Runtime {
                 let Some(ProcessPlatformMetadata::Linux(m)) = &e.platform else {
                     return Ok(vec![]);
                 };
-                if m.cgroup_id.is_none_or(|id| !self.scopes.contains(&id))
+                if m.cgroup_id.is_none_or(|id| {
+                    !self.scopes.contains(&id) && !self.services.as_ref().is_some_and(|s| s.contains(id))
+                })
                     || e.host.boot_session_id != self.boot
                     || e.process.generation_domain.is_legacy()
                 {

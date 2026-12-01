@@ -7,7 +7,7 @@ use super::script_exec_experiment::{
     KernelScriptLaunch, ScriptExecRecord, ScriptLaunchJoin, decode_script_exec_record,
 };
 use super::{ExecFileIdentity, ResolvedExecEvent, ResolvedExecHealth};
-use aya::maps::{Array, MapData, RingBuf};
+use aya::maps::{Array, HashMap as BpfHashMap, MapData, RingBuf};
 use aya::programs::FExit;
 use aya::{Btf, Ebpf};
 use darkaegis_common::config::InterpreterEvidenceConfig;
@@ -21,7 +21,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -34,8 +34,8 @@ struct Scope {
     inode: u64,
 }
 impl Scope {
-    fn open(path: &PathBuf) -> Result<Self, String> {
-        if fs::canonicalize(path).map_err(|e| e.to_string())? != *path {
+    fn open(path: &Path) -> Result<Self, String> {
+        if fs::canonicalize(path).map_err(|e| e.to_string())? != path {
             return Err("scope path must not contain aliases".into());
         }
         let file = OpenOptions::new()
@@ -59,7 +59,7 @@ impl Scope {
             return Err("requires an explicit protected non-root cgroup v2 directory".into());
         }
         Ok(Self {
-            path: path.clone(),
+            path: path.to_owned(),
             file,
             device: m.dev(),
             inode: m.ino(),
@@ -69,6 +69,109 @@ impl Scope {
         let held = self.file.metadata();
         let current = fs::symlink_metadata(&self.path);
         matches!((held,current),(Ok(a),Ok(b)) if a.dev()==self.device && a.ino()==self.inode && b.is_dir() && b.dev()==self.device && b.ino()==self.inode && b.uid()==0 && b.mode()&0o022==0)
+    }
+}
+
+const SYSTEM_SLICE: &str = "/sys/fs/cgroup/system.slice";
+
+fn service_key(path: &Path, parent: u64) -> Option<[u8; 136]> {
+    let name = path.file_name()?.as_encoded_bytes();
+    // Reserve a byte beyond the terminator to distinguish a truncated kernel name.
+    if path.parent()? != Path::new(SYSTEM_SLICE) || !name.ends_with(b".service") || name.len() > 126
+    {
+        return None;
+    }
+    let mut key = [0; 136];
+    key[..8].copy_from_slice(&parent.to_ne_bytes());
+    key[8..8 + name.len()].copy_from_slice(name);
+    Some(key)
+}
+
+/// Live cgroup IDs for selected system services in launch-only observation.
+pub struct InterpreterServiceScopes {
+    parent: Scope,
+    paths: Vec<PathBuf>,
+    ids: BpfHashMap<MapData, u64, u32>,
+}
+impl InterpreterServiceScopes {
+    fn attach(object: &mut Ebpf, paths: Vec<PathBuf>) -> Result<Self, String> {
+        let parent = Scope::open(Path::new(SYSTEM_SLICE))?;
+        let mut keys = BpfHashMap::<_, [u8; 136], u32>::try_from(
+            object
+                .map_mut("SERVICE_KEYS")
+                .ok_or("missing service keys")?,
+        )
+        .map_err(|e| e.to_string())?;
+        for (slot, path) in paths.iter().enumerate() {
+            keys.insert(
+                service_key(path, parent.inode).ok_or("invalid service scope")?,
+                slot as u32 + 1,
+                0,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        for (program, hook) in [
+            ("da_service_removed", "cgroup_rmdir"),
+            ("da_service_renamed", "cgroup_rename"),
+            ("da_service_mkdir", "cgroup_mkdir"),
+        ] {
+            super::attach_raw_tracepoint(object, program, hook)?;
+        }
+        let mut ids = BpfHashMap::try_from(
+            object
+                .take_map("INTERPRETER_SCOPES")
+                .ok_or("missing scopes")?,
+        )
+        .map_err(|e| e.to_string())?;
+        // Install creation and removal observers before seeding any group which
+        // was already running. A held descriptor disambiguates a concurrent exit.
+        for (slot, path) in paths.iter().enumerate() {
+            if Self::metadata(path, &parent)?.is_some() {
+                let scope = match Scope::open(path) {
+                    Ok(s) => s,
+                    Err(_) if Self::metadata(path, &parent)?.is_none() => continue,
+                    Err(e) => return Err(e),
+                };
+                ids.insert(scope.inode, slot as u32 + 1, 0)
+                    .map_err(|e| e.to_string())?;
+                if !scope.current() {
+                    let _ = ids.remove(&scope.inode);
+                }
+            }
+        }
+        Ok(Self { parent, paths, ids })
+    }
+    fn metadata(path: &Path, parent: &Scope) -> Result<Option<u64>, String> {
+        match fs::symlink_metadata(path) {
+            Ok(m)
+                if m.is_dir()
+                    && m.uid() == 0
+                    && m.mode() & 0o022 == 0
+                    && m.dev() == parent.device =>
+            {
+                Ok(Some(m.ino()))
+            }
+            Ok(_) => Err("unprotected interpreter service scope".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+    /// Independently verify the canonical exec's cgroup against the protected
+    /// configured directory. A vanished group cannot authenticate a late exec.
+    pub fn contains(&self, id: u64) -> bool {
+        let Some(slot) = self.ids.get(&id, 0).ok().and_then(|v| v.checked_sub(1)) else {
+            return false;
+        };
+        self.paths.get(slot as usize).is_some_and(|p| {
+            self.parent.current() && Self::metadata(p, &self.parent) == Ok(Some(id))
+        })
+    }
+    fn current(&self) -> bool {
+        self.parent.current()
+            && self
+                .paths
+                .iter()
+                .all(|p| Self::metadata(p, &self.parent).is_ok())
     }
 }
 
@@ -299,6 +402,7 @@ fn hash(text: &str) -> Result<[u8; 32], String> {
 }
 
 struct Source {
+    services: Option<Arc<InterpreterServiceScopes>>,
     control: Array<MapData, u32>,
     ring: AsyncFd<RingBuf<MapData>>,
     input: Array<MapData, u64>,
@@ -310,6 +414,7 @@ impl Source {
     fn attach(
         config: &InterpreterEvidenceConfig,
         scopes: &[Scope],
+        service_paths: Vec<PathBuf>,
         pins: &[Arc<InterpreterPin>],
     ) -> Result<Self, String> {
         if std::env::consts::ARCH != "x86_64" || libc::SYS_execve != 59 || libc::SYS_execveat != 322
@@ -343,9 +448,17 @@ impl Source {
             )
             .map_err(|e| e.to_string())?;
             for scope in scopes {
-                map.insert(scope.inode, 1, 0).map_err(|e| e.to_string())?;
+                map.insert(scope.inode, 0, 0).map_err(|e| e.to_string())?;
             }
         }
+        let services = if service_paths.is_empty() {
+            None
+        } else {
+            Some(Arc::new(InterpreterServiceScopes::attach(
+                &mut object,
+                service_paths,
+            )?))
+        };
         {
             let mut map = aya::maps::HashMap::<_, [u8; 24], u32>::try_from(
                 object
@@ -442,6 +555,7 @@ impl Source {
         let image = counters("PRE_EXEC_IMAGE_LOSS")?;
         let target = counters("PRE_EXEC_TARGET_LOSS")?;
         let mut source = Self {
+            services,
             control,
             ring: AsyncFd::new(ring).map_err(|e| e.to_string())?,
             input,
@@ -468,7 +582,15 @@ impl Source {
             merge_order_failures: 0,
         };
         if !input.is_clean() || resolved.source_read_failures != 0 || resolved.ring_drops != 0 {
-            return Err("interpreter_source_gap".into());
+            return Err(format!(
+                "interpreter_source_gap: input_failures={} input_ring_drops={} unbound_reads={} nonleader_gaps={} image_read_failures={} image_ring_drops={}",
+                input.failures,
+                input.ring_drops,
+                input.unbound_reads,
+                input.nonleader_gaps,
+                resolved.source_read_failures,
+                resolved.ring_drops
+            ));
         }
         Ok((input, resolved))
     }
@@ -585,10 +707,15 @@ impl InterpreterCollector {
         if !config.enabled || config.cgroup_paths.is_empty() || config.cgroup_paths.len() > 8 {
             return Err("interpreter scopes are not enabled".into());
         }
-        let scopes = config
-            .cgroup_paths
+        let (service_paths, fixed_paths): (Vec<_>, Vec<_>) =
+            config.cgroup_paths.iter().cloned().partition(|p| {
+                config.kernel_script_launches
+                    && !config.explicit_input_reads
+                    && service_key(p, 0).is_some()
+            });
+        let scopes = fixed_paths
             .iter()
-            .map(Scope::open)
+            .map(|p| Scope::open(p))
             .collect::<Result<Vec<_>, _>>()?;
         if scopes.iter().enumerate().any(|(i, s)| {
             scopes[..i]
@@ -600,7 +727,7 @@ impl InterpreterCollector {
         if !config.kernel_script_launches && pins.is_empty() {
             return Err("interpreter_no_verified_runtime".into());
         }
-        let source = Source::attach(config, &scopes, &pins)?;
+        let source = Source::attach(config, &scopes, service_paths, &pins)?;
         Ok(Self {
             source,
             scopes,
@@ -611,13 +738,19 @@ impl InterpreterCollector {
             checked: Instant::now(),
         })
     }
-    /// Exact selected scope IDs, for independent canonical cgroup filtering.
+    /// Fixed scope IDs, for independent canonical cgroup filtering.
     pub fn scope_ids(&self) -> Vec<u64> {
         self.scopes.iter().map(|s| s.inode).collect()
     }
+    /// Service scope identities updated synchronously by the kernel lifecycle hooks.
+    pub fn service_scopes(&self) -> Option<Arc<InterpreterServiceScopes>> {
+        self.source.services.clone()
+    }
     /// Refresh source/scope health without disk writes or new attachments.
     pub fn refresh_health(&mut self) -> Result<InterpreterCollectorHealth, String> {
-        if !self.scopes.iter().all(Scope::current) {
+        if !self.scopes.iter().all(Scope::current)
+            || self.source.services.as_ref().is_some_and(|s| !s.current())
+        {
             return Err("interpreter_scope_changed".into());
         }
         if let Some(pin) = self.pins.iter().find(|pin| !pin.selection_current()) {
@@ -863,4 +996,28 @@ fn script_path(bytes: &[u8]) -> Result<(InputActor, InputFile, Option<FilePath>)
             None
         },
     ))
+}
+
+#[cfg(test)]
+mod service_scope_tests {
+    use super::{SYSTEM_SLICE, service_key};
+    use std::path::Path;
+
+    #[test]
+    fn lifecycle_key_requires_the_exact_parent_and_complete_unit_name() {
+        let parent = Path::new(SYSTEM_SLICE);
+        let a = parent.join("apt-daily-upgrade.service");
+        let key = service_key(&a, 17).unwrap();
+        assert_ne!(Some(key), service_key(&a, 18));
+        assert_ne!(
+            Some(key),
+            service_key(&parent.join("apt-daily-upgrade-extra.service"), 17)
+        );
+        assert!(service_key(&parent.join("sub.slice/apt-daily-upgrade.service"), 17).is_none());
+        assert!(service_key(&parent.join("apt-daily-upgrade.scope"), 17).is_none());
+        for (length, accepted) in [(126, true), (127, false)] {
+            let name = format!("{}.service", "x".repeat(length - ".service".len()));
+            assert_eq!(service_key(&parent.join(name), 17).is_some(), accepted);
+        }
+    }
 }

@@ -3455,7 +3455,7 @@ pub(crate) async fn run(loaded: LoadedConfig) -> Result<(), String> {
                 .unwrap_or_default()
                 .trim()
                 .to_owned(),
-            source.scope_ids(),
+            source.scope_ids(), source.service_scopes(),
             interpreter_config.process_capacity,
         )
     });

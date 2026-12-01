@@ -185,6 +185,68 @@ fn install(status: &RuntimeStatus, guard: Arc<MutationSourceGuard>) -> Result<u6
     );
     Ok(generation)
 }
+// A notification only wakes the existing descriptor and lease checks. It never
+// supplies a cgroup ID or authorizes a mutation. Keep the timed fallback for
+// kernels/mounts that cannot report directory creation.
+async fn wait_for_scope(paths: &[std::path::PathBuf]) {
+    use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+    use std::{io, mem::MaybeUninit};
+    use tokio::io::unix::AsyncFd;
+
+    let deadline = tokio::time::Instant::now() + RETRY;
+    let wait = async {
+        let fd = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC)?;
+        let mut names = Vec::with_capacity(paths.len());
+        for path in paths {
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                continue;
+            };
+            if let Ok(wd) = inotify::add_watch(
+                &fd,
+                parent,
+                WatchFlags::CREATE
+                    | WatchFlags::MOVED_TO
+                    | WatchFlags::ONLYDIR
+                    | WatchFlags::DONT_FOLLOW,
+            ) {
+                names.push((wd, name.as_encoded_bytes()));
+            }
+        }
+        // Close the race between the first path check and watch registration.
+        if mutation_cgroups_ready(paths) != Ok(false) {
+            return Ok(());
+        }
+        let fd = AsyncFd::new(fd)?;
+        loop {
+            let mut ready = fd.readable().await?;
+            let result = ready.try_io(|fd| -> io::Result<bool> {
+                let mut buf = [MaybeUninit::uninit(); 4096];
+                let mut reader = inotify::Reader::new(fd.get_ref(), &mut buf);
+                loop {
+                    let event = reader.next()?;
+                    if event
+                        .file_name()
+                        .is_some_and(|n| names.contains(&(event.wd(), n.to_bytes())))
+                    {
+                        return Ok(true);
+                    }
+                    if reader.is_buffer_empty() {
+                        return Ok(false);
+                    }
+                }
+            });
+            if let Ok(found) = result {
+                if found? {
+                    return Ok::<(), io::Error>(());
+                }
+            }
+        }
+    };
+    if matches!(tokio::time::timeout_at(deadline, wait).await, Ok(Err(_))) {
+        tokio::time::sleep_until(deadline).await;
+    }
+}
+
 pub(super) async fn run(
     mut prepared: Prepared,
     status: Arc<RuntimeStatus>,
@@ -200,7 +262,7 @@ pub(super) async fn run(
             }
             match mutation_cgroups_ready(&prepared.config.cgroup_paths) {
                 Ok(false) => {
-                    tokio::time::sleep(RETRY).await;
+                    wait_for_scope(&prepared.config.cgroup_paths).await;
                     continue;
                 }
                 Err(reason) => {
@@ -315,7 +377,6 @@ pub(super) async fn run(
             event = "persistence_cgroup_replaced",
             generation, "old proof revoked; waiting for a fresh selected scope attachment"
         );
-        tokio::time::sleep(RETRY).await;
     }
 }
 

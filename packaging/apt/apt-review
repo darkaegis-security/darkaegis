@@ -1,14 +1,17 @@
 #!/usr/bin/python3 -I
-"""Debian APT hook. Only the post-transaction worker reads endpoint evidence."""
+"""Local APT attribution. Verify package members after the updater finishes."""
 
 import contextlib
 import datetime
 import email.utils
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import select
+import signal
 import shutil
 import sqlite3
 import stat
@@ -25,6 +28,7 @@ RECEIPTS = Path("/var/lib/darkaegis/apt-review")
 CONF = Path("/etc/darkaegis/darkaegis.toml")
 BOOT = Path("/proc/sys/kernel/random/boot_id")
 LISTS = Path("/var/lib/apt/lists")
+DPKG = Path("/usr/bin/dpkg")
 EXACT = "linux_task_birth_monotonic_ns_v1"
 CLOCK_TICKS = os.sysconf("SC_CLK_TCK")
 SAFE_PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]*")
@@ -33,7 +37,9 @@ RULES = {
     for family in ("CRON", "SYSTEMD-SERVICE", "AUTHORIZED-KEYS")
     for op in ("WRITE", "RENAME")
 }
-RULES.update({"DA-PERSIST-SSH-AUTHORIZED-KEYS-WRITE", "DA-PERSIST-SYSTEMD-SERVICE-CREATED"})
+RULES.update(
+    {"DA-PERSIST-SSH-AUTHORIZED-KEYS-WRITE", "DA-PERSIST-SYSTEMD-SERVICE-CREATED"}
+)
 MAX_ALERTS = 4096
 MAX_ARCHIVE = 1 << 30
 MAX_MEMBER = 16 << 20
@@ -101,72 +107,405 @@ def settings():
     ]
 
 
-def apt_identity(operation):
-    # APT forks a helper for shell hooks; use its outermost contiguous APT ancestor.
+def proc_identity(pid, boot):
+    proc = Path("/proc") / str(pid)
+    info = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+    image = object_id((proc / "exe").stat())
+    confirm = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+    if (info[1], info[19]) != (confirm[1], confirm[19]) or image != object_id(
+        (proc / "exe").stat()
+    ):
+        raise ProcessLookupError("process changed during attribution")
+    return {"pid": pid, "ticks": int(info[19]), "boot": boot, "image": image}, int(
+        info[1]
+    )
+
+
+def ancestors():
+    boot = BOOT.read_text().strip()
+    pid = os.getppid()
+    chain = []
+    for _ in range(12):
+        if pid < 2:
+            break
+        actor, pid = proc_identity(pid, boot)
+        chain.append(actor)
+    return chain
+
+
+def apt_identity(operation, chain):
     managers = {
         tuple(object_id(Path("/usr/bin", name).stat())) for name in ("apt", "apt-get")
     }
     found = None
-    boot = BOOT.read_text().strip()
-    pid = os.getppid()
-    for _ in range(8):
-        if pid < 2:
-            break
-        proc = Path("/proc") / str(pid)
-        image = tuple(object_id((proc / "exe").stat()))
-        info = (proc / "stat").read_text().rsplit(")", 1)[1].split()
-        ticks = int(info[19])
-        identity = {"pid": pid, "ticks": ticks, "boot": boot, "image": list(image)}
+    for actor in chain:
         if operation == "finish":
-            # Reinstalling APT can replace its on-disk image before its post hook.
-            saved = JOBS / f"{boot}-{pid}-{ticks}" / "begin"
-            if saved.is_file() and json.loads(saved.read_bytes())["apt"] == identity:
-                return identity
-        if image in managers:
-            found = identity
+            saved = JOBS / native_key(actor) / "begin"
+            if saved.is_file() and json.loads(saved.read_bytes())["apt"] == actor:
+                return actor
+        if tuple(actor["image"]) in managers:
+            found = actor
         elif found:
             break
-        pid = int(info[1])
     return found if operation == "begin" else None
+
+
+def native_key(actor):
+    return f"{actor['boot']}-{actor['pid']}-{actor['ticks']}"
+
+
+def session_id(actor):
+    return hashlib.sha256(("unattended/" + native_key(actor)).encode()).hexdigest()[:32]
+
+
+def birth_ticks(identity):
+    return (
+        int(identity.get("start_time_monotonic_ns") or 0) * CLOCK_TICKS // 1_000_000_000
+    )
+
+
+def frontend_events(db, actor):
+    # The index also mentions processes as parents. Only their own lifecycle qualifies.
+    query = """SELECT e.body FROM subjects s JOIN events e ON e.sequence=s.sequence
+               WHERE s.boot=? AND s.domain=? AND s.pid=?
+                 AND CAST(s.birth AS INTEGER) BETWEEN ? AND ?
+                 AND (e.source GLOB 'fork:*' OR e.source GLOB 'exec:*' OR e.source GLOB 'interpreter:*')
+                 AND json_extract(e.body,'$.event.process.pid')=?
+               ORDER BY s.sequence LIMIT 65"""
+    lo = (actor["ticks"] * 1_000_000_000 + CLOCK_TICKS - 1) // CLOCK_TICKS
+    hi = ((actor["ticks"] + 1) * 1_000_000_000 + CLOCK_TICKS - 1) // CLOCK_TICKS - 1
+    rows = [
+        json.loads(r[0])
+        for r in db.execute(
+            query, (actor["boot"], EXACT, actor["pid"], lo, hi, actor["pid"])
+        )
+    ]
+    return rows if len(rows) <= 64 else []
+
+
+def distro_file(path, package):
+    # Check the installed baseline against the root-protected dpkg inventory.
+    # Member contents used to classify findings are independently archive-authenticated.
+    manifests = [
+        p
+        for p in Path("/var/lib/dpkg/info").glob(package + "*.md5sums")
+        if p.name.split(":")[0].removesuffix(".md5sums") == package
+    ]
+    if not protected(path) or len(manifests) != 1 or not protected(manifests[0]):
+        return None
+    relative = os.fsencode(path).lstrip(b"/")
+    refs = [
+        line[:32]
+        for line in manifests[0].read_bytes().splitlines()
+        if line[32:] == b"  " + relative
+    ]
+    if len(refs) != 1:
+        return None
+    with path.open("rb") as f:
+        a = os.fstat(f.fileno())
+        if not stat.S_ISREG(a.st_mode) or a.st_size > 64 << 20:
+            return None
+        if hashlib.file_digest(f, "md5").hexdigest().encode() != refs[0]:
+            return None
+        b = os.fstat(f.fileno())
+    if a.st_ctime_ns != b.st_ctime_ns or object_id(b) != object_id(path.stat()):
+        return None
+    return object_id(a), a.st_ctime_ns
+
+
+def history_checkpoint(db):
+    # Losing records or restarting the history writer can hide a worker re-exec.
+    row = db.execute("""SELECT id, (SELECT value FROM state WHERE key='dropped')
+        FROM sessions WHERE ended IS NULL ORDER BY id DESC LIMIT 1""").fetchone()
+    return list(row) if row and row[1] is not None else None
+
+
+def unattended_launch(db, chain):
+    script = Path("/usr/bin/unattended-upgrade")
+    interpreter = Path("/usr/bin/python3").resolve(strict=True)
+    if interpreter.parent != script.parent or not re.fullmatch(
+        r"python3\.\d+", interpreter.name
+    ):
+        return None
+    image = object_id(interpreter.stat())
+    for index, actor in enumerate(chain):
+        if actor["image"] != image:
+            continue
+        rows = frontend_events(db, actor)
+        execs = [r["event"] for r in rows if r["event_type"] == "process_exec"]
+        launches = [
+            r["event"]
+            for r in rows
+            if r["event_type"] == "interpreter_activity"
+            and r["event"]["evidence"]["kind"] == "kernel_script_launch"
+        ]
+        if not execs or not launches:
+            continue
+        ex = execs[-1]
+        launch = launches[-1]
+        evidence = launch["evidence"]
+        handoffs = evidence["handoffs"]
+        if (
+            len(handoffs) != 1
+            or launch["exec_event_id"] != ex["event_id"]
+            or launch["process"] != ex["process"]
+            or (ex.get("user") or {}).get("user_id") != "0"
+            or path_text(evidence.get("requested_path") or {}) != str(script)
+            or kernel_object(launch["interpreter"]) != image
+            or kernel_object(handoffs[0]["interpreter"]) != image
+        ):
+            continue
+        sc = distro_file(script, "unattended-upgrades")
+        py = distro_file(interpreter, interpreter.name + "-minimal")
+        if (
+            not sc
+            or not py
+            or sc[0] != kernel_object(handoffs[0]["script"])
+            or py[0] != image
+        ):
+            continue
+        if max(sc[1], py[1]) > int(ex["timestamp"]["observed_unix_ns"]):
+            continue
+        return index, {
+            "event": launch["event_id"],
+            "epoch": int(launch["execution_epoch"]),
+            "exec": ex["event_id"],
+            "process": ex["process"],
+        }
+    return None
+
+
+def unattended_hook(operation, chain, dbs):
+    existing = None
+    for i, actor in enumerate(chain):
+        job = JOBS / session_id(actor)
+        if (job / "begin").is_file():
+            b = json.loads((job / "begin").read_bytes())
+            if b.get("frontend") and b["apt"] == actor:
+                existing = (i, b)
+                break
+    if existing:
+        i, begin = existing
+    elif operation == "begin" and Path("/usr/bin/unattended-upgrade").is_file():
+        history = Path(dbs[1])
+        if not protected(history):
+            return
+        with contextlib.closing(
+            sqlite3.connect(history.as_uri() + "?mode=ro", uri=True, timeout=0.25)
+        ) as db:
+            db.execute("BEGIN")
+            checkpoint = history_checkpoint(db)
+            launch = unattended_launch(db, chain)
+        if not launch or not checkpoint:
+            return
+        i, proof = launch
+        actor = chain[i]
+        rid = session_id(actor)
+        job = JOBS / rid
+        if len(list(JOBS.iterdir())) >= 8:
+            return
+        job.mkdir(mode=0o700)
+        begin = {
+            "id": rid,
+            "apt": actor,
+            "frontend": proof,
+            "history_checkpoint": checkpoint,
+            "dpkg": object_id(DPKG.stat()),
+            "dbs": dbs,
+            "start": time.monotonic_ns(),
+            "wall": time.time_ns() // 1_000_000,
+        }
+        atomic(job / "begin", begin)
+        subprocess.run(
+            [
+                "/usr/bin/systemctl",
+                "start",
+                "--no-block",
+                f"darkaegis-apt-review@{rid}.service",
+            ],
+            check=True,
+        )
+    else:
+        return
+    # APT shell adapters are below the forked Python package worker. Only record
+    # the contiguous interpreter lineage terminating in the authenticated launch.
+    family = [chain[i]]
+    for actor in reversed(chain[:i]):
+        if actor["image"] != family[0]["image"]:
+            break
+        family.append(actor)
+    adapters = chain[: i + 1 - len(family)]
+    shell = object_id(Path("/bin/sh").stat())
+    if any(adapter["image"] != shell for adapter in adapters):
+        return
+    with (job / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if operation == "finish":
+            for parent in reversed(family):
+                opened = job / (native_key(parent) + ".open")
+                if opened.exists():
+                    step = json.loads(opened.read_bytes())
+                    step["end"] = time.monotonic_ns()
+                    atomic(job / ("step-" + uuid.uuid4().hex), step)
+                    opened.unlink()
+                    break
+            return
+        if len(list(job.glob("step-*"))) >= 4096:
+            return
+        opened = job / (native_key(family[-1]) + ".open")
+        step = (
+            json.loads(opened.read_bytes())
+            if opened.exists()
+            else {"family": family, "start": time.monotonic_ns(), "archives": {}}
+        )
+        step["archives"].update(link_archives(job))
+        atomic(opened, step)
+
+
+def link_archives(job):
+    packages = {}
+    slots = {p.name for p in job.glob("*.deb")}
+    for i, raw in enumerate(sys.stdin.buffer):
+        if i >= 4096 or len(raw) > 4096:
+            raise ValueError("package list too long")
+        archive = Path(os.fsdecode(raw.rstrip(b"\n")))
+        name = archive.name.partition("_")[0]
+        if (
+            not SAFE_PACKAGE.fullmatch(name)
+            or archive.suffix != ".deb"
+            or archive.parent.resolve() != CACHE
+        ):
+            continue
+        st = archive.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        slot = f"{st.st_dev}-{st.st_ino}.deb"
+        if slot not in slots and len(slots) >= 4096:
+            continue
+        try:
+            os.link(archive, job / slot, follow_symlinks=False)
+        except FileExistsError:
+            pass
+        if object_id((job / slot).lstat()) != object_id(st):
+            continue
+        slots.add(slot)
+        packages[slot] = name
+    return packages
+
+
+def wait_frontend(actor):
+    try:
+        fd = os.pidfd_open(actor["pid"])
+    except ProcessLookupError:
+        return
+    try:
+        try:
+            live, _ = proc_identity(actor["pid"], actor["boot"])
+        except FileNotFoundError:
+            return
+        if live != actor:
+            return
+        poll = select.poll()
+        poll.register(fd, select.POLLIN)
+        poll.poll()
+    finally:
+        os.close(fd)
+
+
+def verified_steps(db, job, begin, end):
+    if (
+        not begin.get("history_checkpoint")
+        or history_checkpoint(db) != begin["history_checkpoint"]
+    ):
+        return []
+    root = begin["apt"]
+    cache = {}
+
+    def history(actor):
+        key = native_key(actor)
+        if key not in cache:
+            cache[key] = frontend_events(db, actor)
+        return cache[key]
+
+    roots = [r["event"] for r in history(root) if r["event_type"] == "process_exec"]
+    handoffs = [
+        r["event"] for r in history(root) if r["event_type"] == "interpreter_activity"
+    ]
+    if (
+        not roots
+        or roots[-1]["event_id"] != begin["frontend"]["exec"]
+        or not any(
+            h["event_id"] == begin["frontend"]["event"]
+            and h["exec_event_id"] == roots[-1]["event_id"]
+            and h["process"] == begin["frontend"]["process"]
+            and int(h["execution_epoch"]) == begin["frontend"]["epoch"]
+            for h in handoffs
+        )
+    ):
+        return []
+    steps = []
+    for file in job.glob("step-*"):
+        s = json.loads(file.read_bytes())
+        family = s["family"]
+        if not (
+            begin["start"] <= s["start"] <= s["end"] <= end["clock"]
+            and family
+            and family[0] == root
+        ):
+            continue
+        parent = begin["frontend"]["process"]
+        for child in family[1:]:
+            rows = history(child)
+            forks = [r["event"] for r in rows if r["event_type"] == "process_fork"]
+            if (
+                len(forks) != 1
+                or forks[0]["parent"] != parent
+                or int(forks[0]["timestamp"]["source_monotonic_ns"]) > s["start"]
+                or forks[0]["process"]["generation_domain"] != EXACT
+                or birth_ticks(forks[0]["process"]) != child["ticks"]
+                or child["image"] != root["image"]
+                or any(r["event_type"] == "process_exec" for r in rows)
+            ):
+                break
+            parent = forks[0]["process"]
+        else:
+            # Forks inherit the Linux exec epoch. The launch of dpkg increments
+            # it once, including when an intermediate re-exec would reuse Python.
+            steps.append(
+                {
+                    **s,
+                    "apt": family[-1],
+                    "parent": parent,
+                    "child_epoch": begin["frontend"]["epoch"] + 1,
+                }
+            )
+    return steps
 
 
 def hooks(operation):
     dbs = settings()
-    actor = apt_identity(operation) if dbs else None
-    if not actor:
-        return
-    if not protected(CACHE) or not protected(RECEIPTS.parent):
+    if not dbs or not protected(CACHE) or not protected(RECEIPTS.parent):
         return
     private(JOBS)
     private(RECEIPTS)
-    key = f"{actor['boot']}-{actor['pid']}-{actor['ticks']}"
-    job = JOBS / key
     if operation == "begin":
         # Discard interrupted observers and package hard links after one day.
         for old in JOBS.iterdir():
             if old.is_dir() and time.time() - old.stat().st_mtime > 86400:
                 shutil.rmtree(old)
+    chain = ancestors()
+    actor = apt_identity(operation, chain)
+    if not actor:
+        unattended_hook(operation, chain, dbs)
+        return
+    key = native_key(actor)
+    job = JOBS / key
+    if operation == "begin":
         if job.exists() or len(list(JOBS.iterdir())) >= 8:
             return
         job.mkdir(mode=0o700)
         try:
-            packages = {}
-            for i, raw in enumerate(sys.stdin.buffer):
-                if i >= 4096 or len(raw) > 4096:
-                    raise ValueError("package list too long")
-                archive = Path(os.fsdecode(raw.rstrip(b"\n")))
-                name = archive.name.partition("_")[0]
-                if not SAFE_PACKAGE.fullmatch(name) or archive.suffix != ".deb":
-                    continue
-                # Only link regular cache entries. A later worker authenticates a private
-                # snapshot of the bytes. Packages from other filesystems remain ungrouped.
-                if archive.parent.resolve() != CACHE or not stat.S_ISREG(
-                    archive.lstat().st_mode
-                ):
-                    continue
-                dst = f"{i}.deb"
-                os.link(archive, job / dst, follow_symlinks=False)
-                packages[dst] = name
+            packages = link_archives(job)
             atomic(
                 job / "begin",
                 {
@@ -174,7 +513,7 @@ def hooks(operation):
                     "apt": actor,
                     "archives": packages,
                     "dbs": dbs,
-                    "dpkg": object_id(Path("/usr/bin/dpkg").stat()),
+                    "dpkg": object_id(DPKG.stat()),
                     "start": time.monotonic_ns(),
                     "wall": time.time_ns() // 1_000_000,
                 },
@@ -385,14 +724,7 @@ def anchored(history, begin, end, alerts):
             continue
         exe = ctx.get("observed_execution") or {}
         parent = exe.get("parent") or {}
-        if (
-            parent.get("pid") != begin["apt"]["pid"]
-            or parent.get("generation_domain") != EXACT
-            or int(parent.get("start_time_monotonic_ns") or 0)
-            * CLOCK_TICKS
-            // 1_000_000_000
-            != begin["apt"]["ticks"]
-        ):
+        if not parent_matches(parent, begin):
             continue
         key = process_key(ctx["process"])
         if key and ctx["process"] == exe.get("process"):
@@ -413,6 +745,7 @@ def anchored(history, begin, end, alerts):
             if (
                 not ex
                 or ex["parent"] != execution["parent"]
+                or not expected_exec_epoch(ex, begin)
                 or not begin["start"]
                 <= int(ex["timestamp"]["source_monotonic_ns"])
                 <= end["clock"]
@@ -433,6 +766,92 @@ def anchored(history, begin, end, alerts):
     return results
 
 
+def dpkg_transition(history, begin, end, steps, new_object):
+    # Search only successful canonical replacements of the selected dpkg path.
+    query = """SELECT body FROM events WHERE boot=? AND domain=? AND source GLOB 'mutation:*'
+        AND recorded BETWEEN ? AND ? AND json_extract(body,'$.event.path.value')=?
+        AND json_extract(body,'$.event.mutation.operation')='rename' LIMIT 2"""
+    observations = history.execute(
+        query,
+        (
+            begin["apt"]["boot"],
+            EXACT,
+            begin["wall"],
+            end["wall"] + 2000,
+            os.fsencode(DPKG).hex(),
+        ),
+    ).fetchall()
+    if len(observations) != 1:
+        return None
+    m = json.loads(observations[0][0])["event"]
+    if (
+        m["execution"]["state"] != "exact"
+        or kernel_object(m["executable_file"]) != begin["dpkg"]
+        or kernel_object(m["file"]) != new_object
+        or m["entry_credentials"] != m["completion_credentials"]
+        or any(m["entry_credentials"].values())
+    ):
+        return None
+    when = int(m["timestamp"]["source_monotonic_ns"])
+    previous = m["mutation"]["previous"]
+    if (
+        previous["directory"] != m["directory"]
+        or path_text(previous["name"]) != "dpkg.dpkg-new"
+    ):
+        return None
+    row = history.execute(
+        "SELECT body FROM events WHERE boot=? AND domain=? AND source=?",
+        (begin["apt"]["boot"], EXACT, m["execution"]["event_id"]),
+    ).fetchone()
+    if not row:
+        return None
+    ex = json.loads(row[0])["event"]
+    if ex["process"] != m["process"] or (ex.get("user") or {}).get("user_id") != "0":
+        return None
+    for step in steps:
+        if (
+            parent_matches(ex.get("parent") or {}, step)
+            and expected_exec_epoch(ex, step)
+            and step["start"]
+            <= int(ex["timestamp"]["source_monotonic_ns"])
+            <= int(m["entry_monotonic_ns"])
+            <= when
+            <= step["end"]
+        ):
+            return when, step["archives"]
+    return None
+
+
+def expected_exec_epoch(execution, step):
+    if "child_epoch" not in step:
+        return True
+    metadata = (execution.get("platform") or {}).get("metadata") or {}
+    proof = metadata.get("kernel_exec_proof") or {}
+    return proof.get("self_exec_id") == step["child_epoch"]
+
+
+def parent_matches(parent, step):
+    return (
+        parent.get("generation_domain") == EXACT
+        and parent.get("pid") == step["apt"]["pid"]
+        and birth_ticks(parent) == step["apt"]["ticks"]
+        and ("parent" not in step or parent == step["parent"])
+    )
+
+
+def permitted_image(m, records, begin):
+    image = kernel_object(m["executable_file"])
+    if image == begin["dpkg"]:
+        return True
+    transition = begin.get("transition")
+    if not transition or image != transition[0]:
+        return False
+    ex = records.get(m["execution"].get("event_id"))
+    return ex is not None and transition[1] < int(
+        ex["timestamp"]["source_monotonic_ns"]
+    ) <= int(m["entry_monotonic_ns"])
+
+
 def rename_anchors(records, begin, end):
     anchors = {}
     for m in records.values():
@@ -443,7 +862,7 @@ def rename_anchors(records, begin, end):
             <= int(m["entry_monotonic_ns"])
             <= int(m["timestamp"]["source_monotonic_ns"])
             <= end["clock"]
-            or kernel_object(m["executable_file"]) != begin["dpkg"]
+            or not permitted_image(m, records, begin)
             or m["entry_credentials"] != m["completion_credentials"]
             or any(m["completion_credentials"].values())
         ):
@@ -558,10 +977,10 @@ def verify_files(job, archives, paths):
             if total <= MAX_ARCHIVE:
                 f.flush()
                 f.seek(0)
-                archived[h.hexdigest().encode()] = (f, pkg)
+                archived[h.hexdigest().encode()] = (f, pkg, slot)
         trusted = signed_archives(archived.keys()) if archived else {}
         verified = {}
-        for sha, (f, pkg) in archived.items():
+        for sha, (f, pkg, slot) in archived.items():
             if sha not in trusted or trusted[sha][0] != pkg:
                 continue
             for path, ref in members(f, paths).items():
@@ -596,6 +1015,7 @@ def verify_files(job, archives, paths):
                                 object_id(after),
                                 sha.decode(),
                                 ref[0],
+                                slot,
                             )
                 except OSError:
                     continue
@@ -608,14 +1028,17 @@ def review(rid):
     job = JOBS / rid
     try:
         begin = json.loads((job / "begin").read_bytes())
-        end = json.loads((job / "end").read_bytes())
-        if (
-            begin["id"] != rid
-            or begin["apt"]["boot"] != BOOT.read_text().strip()
-            or end["wall"] < begin["wall"]
-        ):
+        if begin["id"] != rid or begin["apt"]["boot"] != BOOT.read_text().strip():
             return
-        time.sleep(2)  # Allow the local history writer to commit its last batch.
+        if begin.get("frontend"):
+            wait_frontend(begin["apt"])
+            end = {"wall": time.time_ns() // 1_000_000, "clock": time.monotonic_ns()}
+        else:
+            end = json.loads((job / "end").read_bytes())
+        if end["wall"] < begin["wall"]:
+            return
+        signal.alarm(900)
+        time.sleep(2)
         with contextlib.ExitStack() as stack:
             dbs = []
             for name in begin["dbs"]:
@@ -638,14 +1061,52 @@ def review(rid):
             ]
             if len(alerts) > MAX_ALERTS:
                 return
-            changes = associated(anchored(dbs[1], begin, end, alerts), begin, end)
-        verified = verify_files(
-            job, begin["archives"], {path for _, path, _, _, _ in changes}
-        )
+            dbs[1].execute("BEGIN")
+            steps = (
+                verified_steps(dbs[1], job, begin, end)
+                if begin.get("frontend")
+                else [
+                    {
+                        "apt": begin["apt"],
+                        "start": begin["start"],
+                        "end": end["clock"],
+                        "archives": begin["archives"],
+                    }
+                ]
+            )
+            archives = {
+                slot: pkg for step in steps for slot, pkg in step["archives"].items()
+            }
+            transition = None
+            current = object_id(DPKG.stat())
+            if current != begin["dpkg"] and "dpkg" in archives.values():
+                link = dpkg_transition(dbs[1], begin, end, steps, current)
+                if link:
+                    proof = verify_files(
+                        job,
+                        {k: v for k, v in link[1].items() if v == "dpkg"},
+                        {str(DPKG)},
+                    ).get(str(DPKG))
+                    if proof and proof[0][0] == "dpkg" and proof[1] == current:
+                        transition = (current, link[0])
+            changes = []
+            eligible = {}
+            for step in steps:
+                if not step["archives"]:
+                    continue
+                window = {**begin, **step, "transition": transition}
+                finish = {"clock": step["end"]}
+                candidates = anchored(dbs[1], window, finish, alerts)
+                for change in associated(candidates, window, finish):
+                    aid = change[0]["alert_id"]
+                    if aid not in eligible:
+                        changes.append(change)
+                    eligible.setdefault(aid, set()).update(step["archives"])
+        verified = verify_files(job, archives, {path for _, path, _, _, _ in changes})
         rows = []
         for a, path, role, obj, anchor in changes:
             proof = verified.get(path)
-            if not proof or proof[1] != obj:
+            if not proof or proof[1] != obj or proof[4] not in eligible[a["alert_id"]]:
                 continue
             ctx = a["file_context"]
             package, version, arch = proof[0]

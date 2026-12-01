@@ -4,7 +4,7 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
-version=0.0.1~eval3~rc1
+version=0.0.1~eval3~rc3
 arch=$(dpkg --print-architecture)
 if [[ $arch != amd64 || $(uname -m) != x86_64 ]]; then
     echo "The evaluation package currently targets native Debian/Ubuntu amd64." >&2

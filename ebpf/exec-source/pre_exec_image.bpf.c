@@ -198,12 +198,19 @@ struct pt_regs {
 
 SEC("raw_tracepoint/sys_exit")
 int da_pre_exec_failed_return(struct bpf_raw_tracepoint_args *ctx) {
-    u64 pid_tgid = bpf_get_current_pid_tgid();
-    if (!watched((u32)(pid_tgid >> 32)))
-        return 0;
     long result = (long)ctx->args[1];
     if (result >= 0)
         return 0;
+#ifdef DA_SCOPE_SELECTOR
+    /* A failed non-exec syscall must not register a process for retirement.
+     * emit_image registers the actor after we confirm the syscall number. */
+    if (!da_scope_enabled())
+        return 0;
+#else
+    u64 pid_tgid = bpf_get_current_pid_tgid();
+    if (!watched((u32)(pid_tgid >> 32)))
+        return 0;
+#endif
     struct pt_regs *regs = (void *)(unsigned long)ctx->args[0];
     u64 syscall = 0;
     if (!regs || CORE_READ(syscall, regs, orig_ax)) {
