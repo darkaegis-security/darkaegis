@@ -46,6 +46,27 @@ sudo dactl console
 
 In the console, press **4** for **Health** to see whether the kernel accepted the requested collectors. With process collection active, run `sleep 10` in another terminal and look in **3 Processes**. In **1 Overview**, press **p** to review the effective capture and privacy settings.
 
+## Measure executable files
+
+Enable `telemetry.signal_context.executable_sha256` only when you want local
+hash searches. It requires process collection, signal context and executable
+image inspection. Start with [a local SHA-256 check](digest-hunting.md).
+The switch defaults to off and leaves execution policy unchanged.
+
+## Declare the sources you expect
+
+Edit the existing `[telemetry]` table. The default `required_sources = []` checks every selected source and adds no requirements. For a new process-only installation use the following settings alongside the packaged object path.
+
+```toml
+[telemetry]
+required_sources = ["processes"]
+processes = true
+```
+
+The checklist only declares expectations. With `processes = false`, the same requirement reports **Required but off**. The agent can still start so you can diagnose the gap. Accepted names are `processes`, `network`, `filesystem`, `signal_context`, `identity_context`, `interpreter_evidence` and `persistence_evidence`. Each name may appear once.
+
+Review `sudo dactl config check --config /etc/darkaegis/darkaegis.toml --json` before restarting. Its `monitoring_preview` includes unmet requirements, the process argument switch, history choices, activity limits and configured protection modes. Starting from the packaged defaults keeps enforcement off. Check saved mode overrides separately with `sudo dactl protection`. After startup, [verify the live source](dactl.md#verify-monitoring).
+
 ## Decide what should survive a restart
 
 The agent keeps a bounded set of recent findings and process observations in memory. Enable storage before the period you intend to investigate. Each setting preserves a different part of the evidence.
@@ -94,6 +115,49 @@ File-response policies that use exact process identity require the kernel to rep
 | Symptom | What to check |
 | --- | --- |
 | Cannot connect or permission denied | Run `systemctl is-active darkaegis-agent`, then `sudo dactl status`. If you configured a different socket, pass its path with `--socket`. |
+| The agent is inactive after maintenance | Check `sudo journalctl -u darkaegis-agent -b`. The packaged service uses `Restart=on-failure`. An exit caused by `SIGHUP` can leave it stopped. If the stop was unintentional, run `sudo systemctl start darkaegis-agent` and `sudo dactl coverage`. Activity during the outage may be missing. |
 | The service fails after an edit | Re-run the check on the exact file used by systemd. Inspect `sudo journalctl -u darkaegis-agent -b -n 50` for startup errors. |
 | The service runs but a collector is unavailable | In **Health**, check the individual collector and its reported error. Check the configured object path and the service journal for kernel attachment errors. |
 | A stored alert opens but activity is missing | Check whether the relevant collector and event history were active at the time, the retention window, and any reported losses. Enabling storage later cannot recover earlier events. |
+
+## File-write protection
+
+Use `prevention.file_write` to protect an existing regular file from changes by one systemd service. Start in Audit with a file and service you administer.
+
+```toml
+[prevention.file_write]
+mode = "audit"
+service_unit = "example-worker.service"
+path = "/etc/example/service.conf"
+reason = "Only the configuration manager should write this file"
+```
+
+Validate the configuration with `dactl config check`, restart the agent, and run `sudo dactl protection`. Check that file-write protection shows **active** before relying on it. Change the mode to `enforce` to deny matching writes or `off` to detach. Off is the default.
+
+| Decision | What happened |
+| --- | --- |
+| Would block file write | The service requested a file change. Audit allowed the request to proceed. |
+| File write blocked | The kernel returned `EPERM` for the operation shown in the finding. The service can continue running. |
+
+In `sudo dactl console`, press **5** for Defense. The decision identifies the operation, target, service, process, executable when available, UID/GID and policy reason. Receipts created by an older agent remain readable as ordinary writes. The local owner-only receipt file retains the latest 32 decisions across restarts, and Protection shows the newest eight. With the full-alert store enabled, `sudo dactl alerts history --rule DA-FILE-WRITE-BLOCKED` and `sudo dactl alerts show ALERT_ID` open retained findings. Receipt loss and storage errors appear in Protection.
+
+The guard requires cgroup v2, kernel BTF and active BPF LSM hooks. Protection becomes active after every required hook attaches. The agent verifies the root-owned regular file, its parent directory and `system.slice`. A service directly under that slice is identified at the permission check, including its first access after creation or recreation. Another service can perform authorized maintenance.
+
+Enforce covers ordinary writes, pathname and descriptor truncation (including open with truncation), rename onto or away from the file, removal, new writable shared mappings, and adding write permission to a shared mapping. Shared read-only and private copy-on-write mappings remain available. The guard matches the initially pinned inode and the exact directory entry. A regular file installed at that entry by authorized maintenance is covered immediately through that name. An alternate hard link to the replacement inode is outside this name-based guarantee. Review changes to the parent directory, mounts or symlink targets before relying on coverage.
+
+**Service startup.** For a service that requires protection before it runs, add a systemd drop-in for that service. Substitute its actual file path. The pre-start command checks the effective mode, service, path and attachment through the local agent socket. The `+` prefix lets this check access the owner-only socket even when the workload uses an unprivileged account.
+
+```ini
+[Unit]
+BindsTo=darkaegis-agent.service
+After=darkaegis-agent.service
+
+[Service]
+ExecStartPre=+/usr/bin/dactl protection require-file-write %n /etc/example/service.conf
+```
+
+After installing the drop-in, run `systemctl daemon-reload`. If the service already has writable shared mappings, stop it before switching to Enforce and start it after the guard is active. Existing mappings retain previously granted permissions. In Enforce, the agent starts a second, capability-restricted system service named `darkaegis-file-guard-…`. It holds the same kernel hooks, selected file and directory references. The readiness check succeeds only after this service confirms ownership. If the agent exits unexpectedly, the kernel continues denying changes while systemd stops the dependent workload. For a workload allowed to keep running, the guard can hand over to a recovered agent, including an explicit change to Audit or Off.
+
+While the agent is offline, the holder saves confirmed denials to a root-only local delivery journal beside the file-write receipt history. The agent replays them on restart, including after a change to Off. Each receipt keeps its original kernel event ID, time, operation, path, service, process, UID/GID and policy reason. Defense keeps the latest 32 receipts and shows the newest eight. Enable the local full-alert store for longer history.
+
+The journal can hold 512 pending denials. If storage fills, the holder keeps enforcing and retries from the kernel buffer. When the workload retires it releases its protection handles and allows up to ten additional seconds to save remaining evidence. A full buffer can lose records. Check the missing receipt count and storage warning in Defense. The adjacent `.file-write.evidence-gap` marker preserves the warning across restarts. If the underlying filesystem cannot record even that marker, consult the holder’s system journal. Previously lost events cannot be reconstructed.

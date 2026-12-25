@@ -10,8 +10,9 @@
 
 - [Administer darkaegis-agent](guides/darkaegis-agent.md) — choose what the host collects, keep evidence across restarts, and verify which protections are active.
 - [Investigate with dactl](guides/dactl.md) — follow a finding from the alert queue to the process, its ancestry, related activity, and any recorded response.
+- [Hunt for a file by SHA-256](guides/digest-hunting.md) — look up measured executions and blocked attempts, check coverage, and save a local watch.
 
-The Debian package installs both guides under `/usr/share/doc/darkaegis-agent/guides/` for offline use.
+The Debian package installs the guides under `/usr/share/doc/darkaegis-agent/guides/` for offline use, including [how to bookmark a finding and resume a local investigation](guides/local-follow-up.md).
 
 ## What an investigation looks like
 
@@ -26,7 +27,9 @@ A legitimate installer and an unexpected shell can both run a file from `/tmp`. 
 
 ## Build and install on Debian or Ubuntu
 
-**This source release is for evaluation.** The package starts with telemetry and enforcement off. You can inspect a diagnostic alert immediately after installation, before enabling collection.
+**This release is for evaluation.** A fresh installation starts with telemetry and enforcement off. You can inspect a diagnostic alert immediately after starting the agent, before enabling collection.
+
+For a prebuilt package, download the [RC4 Debian package and SHA256SUMS](https://github.com/darkaegis-security/darkaegis/releases/tag/v0.0.1-eval3-rc4) into the same directory. Follow the verification and installation steps on the release page. To build from source, follow the steps below.
 
 Use an amd64 evaluation machine with systemd. To upgrade an existing standalone evaluation, install the newer package with the same APT command below. APT preserves local configuration changes and restarts a running agent. Build on the target distribution so the native binaries match its C library. Use a Clang build that supports the BPF target.
 
@@ -54,7 +57,7 @@ LLVM_PREFIX=/usr/lib/llvm-21 PATH="/usr/lib/llvm-21/bin:$PATH" cargo install bpf
 ### Install and start the agent
 
 ```sh
-sudo apt install ./target/packages/darkaegis-agent_0.0.1~eval3~rc3_amd64.deb
+sudo apt install ./target/packages/darkaegis-agent_0.0.1~eval3~rc4_amd64.deb
 sudo dactl config check --config /etc/darkaegis/darkaegis.toml
 ```
 
@@ -63,6 +66,7 @@ After the configuration check succeeds, start the service and confirm that `dact
 ```sh
 sudo systemctl enable --now darkaegis-agent
 sudo dactl status
+sudo dactl coverage
 ```
 
 If startup fails, inspect the service log with `sudo journalctl -u darkaegis-agent -b -n 50`.
@@ -83,6 +87,7 @@ In the console, press **2** for **Alerts**, select the diagnostic with the arrow
 | --- | --- |
 | **1** / **2** / **3** | Open Overview / Alerts / Processes |
 | **4** / **5** | Open Health / Defense |
+| **6** | Search by SHA-256 and review local watches |
 | **Esc** / **?** / **q** | Go back / show key bindings / quit |
 
 ## Enable local process collection

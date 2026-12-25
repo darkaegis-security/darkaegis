@@ -2,8 +2,16 @@
 schema_version = 1
 
 [telemetry]
+# Readiness expectations only. Listing a source does not turn it on.
+required_sources = []
 processes = false
 process_ebpf_object_path = "/usr/lib/darkaegis/ebpf/darkaegis-ebpf"
+
+[telemetry.signal_context]
+enabled = false
+executable_images = false
+# Requires process collection, signal context and executable_images.
+executable_sha256 = false
 
 [local_alert_store]
 enabled = false

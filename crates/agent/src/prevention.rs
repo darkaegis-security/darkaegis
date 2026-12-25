@@ -192,6 +192,19 @@ impl ProtectionController {
         Self::fit_frame(response)
     }
 
+    pub(crate) fn digests(
+        &self,
+        query: &darkaegis_protocol::DigestQuery,
+    ) -> (Vec<darkaegis_protocol::ProtectionDecision>, u32, u32, bool) {
+        let ledger = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ledger
+            .clone();
+        ledger.digests(query)
+    }
+
     fn fit_frame(mut response: ProtectionResponse) -> ProtectionResponse {
         // Leave room for the response tag and continuation. One pair of complete
         // Linux paths always fits. A busy host can return several pages.
@@ -375,6 +388,7 @@ impl ProtectionRuntime {
         boot_session_id: Option<String>,
     ) -> Result<(Arc<Self>, Option<ProtectionWorker>), String> {
         let response = ProtectionResponse {
+            file_write:None,
             protocol_version: PROTOCOL_VERSION,
             mode: match config.mode {
                 ExecutionPreventionMode::Off => "off",

@@ -13,6 +13,7 @@ pub mod graph_exec_bridge;
 pub mod interpreter_evidence;
 #[cfg(feature = "interpreter-evidence")]
 pub mod interpreter_input_experiment;
+mod kernel_prototype;
 pub mod notification_identity;
 mod notification_identity_contract;
 pub mod ordered_exec_checkpoint_store;
@@ -27,7 +28,6 @@ mod pre_exec_resolved;
 mod pre_exec_resolved_source;
 #[cfg(feature = "interpreter-evidence")]
 pub mod script_exec_experiment;
-mod kernel_prototype;
 pub mod task_birth_source;
 
 pub use binary_fingerprint::{
@@ -76,6 +76,8 @@ pub use pre_exec_resolved_source::LinuxResolvedExecEventSource;
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fs::{self, File};
+mod image_measurement;
+pub use image_measurement::{ImageMeasurement, ImageMeasurementSkip};
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsFd, AsRawFd};
@@ -1445,7 +1447,7 @@ fn is_elf_shared_object(file: &File) -> bool {
 /// before and after procfs inspection; no symbols, strings, arguments, section
 /// contents, or executable bytes cross the boundary.
 pub fn inspect_linux_executable_image(process_event: &ProcessExecEvent) -> Result<Event, String> {
-    inspect_linux_executable_image_version(process_event, false, None)
+    inspect_linux_executable_image_version(process_event, false, None, None)
 }
 
 /// Produces executable-image schema 4 with pinned-image backing and control-flow
@@ -1458,7 +1460,7 @@ pub fn inspect_linux_executable_image(process_event: &ProcessExecEvent) -> Resul
 pub fn inspect_linux_executable_image_with_control_flow(
     process_event: &ProcessExecEvent,
 ) -> Result<Event, String> {
-    inspect_linux_executable_image_version(process_event, true, None)
+    inspect_linux_executable_image_version(process_event, true, None, None)
 }
 
 /// Debug-only timing of procfs executable-image inspection. These fields are
@@ -1484,7 +1486,8 @@ pub fn inspect_linux_executable_image_with_control_flow_timing(
     process_event: &ProcessExecEvent,
 ) -> (Result<Event, String>, ExecutableImageInspectionTiming) {
     let mut timing = ExecutableImageInspectionTiming::default();
-    let result = inspect_linux_executable_image_version(process_event, true, Some(&mut timing));
+    let result =
+        inspect_linux_executable_image_version(process_event, true, Some(&mut timing), None);
     timing.finish_age_ns = executable_image_source_age_ns(process_event);
     (result, timing)
 }
@@ -1505,10 +1508,29 @@ fn executable_image_source_age_ns(process_event: &ProcessExecEvent) -> Option<u6
         .checked_sub(source_ns)
 }
 
+/// Opted-in image measurement with per-collector I/O limits.
+pub fn inspect_linux_executable_image_measured(
+    process_event: &ProcessExecEvent,
+    budget: &mut ImageMeasurement,
+    mut timing: Option<&mut ExecutableImageInspectionTiming>,
+) -> Result<Event, String> {
+    let result = inspect_linux_executable_image_version(
+        process_event,
+        true,
+        timing.as_deref_mut(),
+        Some(budget),
+    );
+    if let Some(timing) = timing {
+        timing.finish_age_ns = executable_image_source_age_ns(process_event);
+    }
+    result
+}
+
 fn inspect_linux_executable_image_version(
     process_event: &ProcessExecEvent,
     include_control_flow: bool,
     mut timing: Option<&mut ExecutableImageInspectionTiming>,
+    measurement: Option<&mut ImageMeasurement>,
 ) -> Result<Event, String> {
     if let Some(timing) = timing.as_deref_mut() {
         timing.start_age_ns = executable_image_source_age_ns(process_event);
@@ -1610,6 +1632,7 @@ fn inspect_linux_executable_image_version(
         host: process_event.host.clone(),
         process: process_event.process,
         role: ExecutableImageRole::MainExecutable,
+        fingerprint: measurement.and_then(|budget| budget.measure(process_event, &file, &metadata)),
         path: FilePath::from_unix_bytes(path).map_err(|error| error.to_string())?,
         format: ExecutableImageFormat::Elf,
         backing,

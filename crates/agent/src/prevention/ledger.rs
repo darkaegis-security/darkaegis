@@ -390,6 +390,55 @@ impl DecisionLedger {
         response.recent.reverse();
     }
 
+    /// Copy only matching file evidence. Release the permission ledger lock
+    /// before formatting paths, finding related alerts or doing any I/O.
+    pub(super) fn digests(
+        &self,
+        query: &darkaegis_protocol::DigestQuery,
+    ) -> (Vec<darkaegis_protocol::ProtectionDecision>, u32, u32, bool) {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut decisions = Vec::new();
+        let mut measured = 0;
+        let mut missing = 0;
+        let mut comparable = false;
+        for d in &state.journal.recent {
+            if let Some(digest) = d
+                .sha256
+                .as_ref()
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                measured += 1;
+                if !(query.from_ms..=query.through_ms).contains(&d.observed_unix_ms)
+                    || query
+                        .kind
+                        .is_some_and(|k| k != darkaegis_protocol::DigestHit::permission_kind(d))
+                    || query.uid.is_some_and(|u| {
+                        state
+                            .contexts
+                            .get(&d.decision_id)
+                            .and_then(|c| c.actor.as_ref())
+                            .map(|a| a.user.id)
+                            != Some(u)
+                    })
+                {
+                    continue;
+                }
+                comparable = true;
+                if digest.eq_ignore_ascii_case(&query.sha256) {
+                    let mut decision = d.clone();
+                    decision.context = state.contexts.get(&d.decision_id).cloned();
+                    decisions.push(decision);
+                }
+            } else {
+                missing += 1;
+            }
+        }
+        (decisions, measured, missing, comparable)
+    }
+
     pub(super) fn add_context(&self, recent: &mut [ProtectionDecision]) {
         let state = self
             .state

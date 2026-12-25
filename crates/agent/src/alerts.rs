@@ -491,6 +491,88 @@ impl AlertEmitter {
             .get_fault_evidence(alert_id, event_id)
     }
 
+    /// Join only exact source events within the same process lifetime.
+    pub(crate) fn digest_findings(
+        &self,
+        hit: &mut darkaegis_protocol::DigestHit,
+    ) -> Result<(), String> {
+        let (Some(process), Some(exec), Some(boot)) =
+            (hit.process, hit.exec_event_id.as_ref(), hit.boot.as_ref())
+        else {
+            return Ok(());
+        };
+        let Some(start) = process.start_time_monotonic_ns else {
+            return Ok(());
+        };
+        let scope = AlertProcessFilter {
+            boot_session_id: boot.clone(),
+            generation_domain: process.generation_domain,
+            pid: process.pid,
+            start_time_monotonic_ns: start,
+        };
+        let sources = [&hit.cursor.source, exec];
+        let mut rows = {
+            let mut recent = self
+                .recent
+                .lock()
+                .map_err(|_| "recent alerts unavailable".to_owned())?;
+            if let Some(config) = &self.persistence {
+                recent.prune_expired(unix_millis()?, config.retention_days);
+            }
+            recent
+                .alerts
+                .iter()
+                .rev()
+                .filter(|r| sources.contains(&&r.source_event_id))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let mut failed = false;
+        for source in sources {
+            match self.stored_page(
+                None,
+                4,
+                None,
+                None,
+                Some(scope.clone()),
+                Some(source.clone()),
+            ) {
+                Ok(Some((stored, more))) => {
+                    rows.extend(stored);
+                    hit.more_findings |= more.is_some();
+                }
+                Ok(None) => {}
+                Err(_) => failed = true,
+            }
+        }
+        for r in rows {
+            if r.test
+                || r.process_pid != scope.pid
+                || r.process_generation_domain != scope.generation_domain
+                || r.process_start_monotonic_ns != Some(start)
+                || !sources.contains(&&r.source_event_id)
+                || darkaegis_events::source_event_boot_session_id(&r.source_event_id)
+                    != Some(boot.as_str())
+                || hit.findings.iter().any(|a| a.alert_id == r.alert_id)
+            {
+                continue;
+            }
+            if hit.findings.len() == 4 {
+                hit.more_findings = true;
+                break;
+            }
+            hit.findings.push(darkaegis_protocol::DigestFinding {
+                alert_id: r.alert_id,
+                rule: r.rule_name,
+            });
+        }
+        if failed {
+            Err("retained findings unavailable".into())
+        } else {
+            Ok(())
+        }
+    }
+
     /// Optional full-alert history, mapped back to the compact local summary
     /// projection. The IPC handler must run this worker read off the executor.
     pub(crate) fn stored_page(
@@ -704,11 +786,24 @@ impl AlertEmitter {
             .and_then(|_| finding.cited_process_fault().cloned());
         #[cfg(not(feature = "local-alert-fault-evidence"))]
         let source_fault = None;
-        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
-        let suffix = format!(
-            "{:016x}-{:08x}-{sequence:016x}",
-            finding.timestamp_unix_ms, finding.process.pid
-        );
+        let suffix = if finding.rule_id == "DA-FILE-WRITE-BLOCKED" {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(finding.event_id.as_bytes()).iter().fold(
+                String::from("fw-"),
+                |mut id, byte| {
+                    use std::fmt::Write;
+                    write!(id, "{byte:02x}").expect("writing to String");
+                    id
+                },
+            )
+        } else {
+            let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
+            format!(
+                "{:016x}-{:08x}-{sequence:016x}",
+                finding.timestamp_unix_ms, finding.process.pid
+            )
+        };
+
         let supporting_evidence_count = finding.supporting_event_ids.len().saturating_sub(1);
         let risk = score_alert(
             finding.severity,
@@ -820,12 +915,37 @@ impl AlertEmitter {
         }
         alert.validate().map_err(|error| error.to_string())?;
 
+        let confirmed_write = alert.rule_id == "DA-FILE-WRITE-BLOCKED";
         let scope = Scope::from_alert(&alert)?;
-        let decision = self
-            .limiter
-            .lock()
-            .map_err(|_| "security-alert rate limiter is unavailable".to_owned())?
-            .evaluate(&scope, &alert, now, unix_millis().unwrap_or(0));
+        let decision = if confirmed_write {
+            // The kernel already denied this particular request. Every distinct
+            // denial needs a receipt, even during a burst from one process.
+            #[cfg(feature = "local-alert-sqlite")]
+            if let Some(store) = &self.local_store {
+                store.commit_file_denial(&alert)?;
+            }
+            let recent = self
+                .recent
+                .lock()
+                .map_err(|_| "recent alerts unavailable")?;
+            if recent.alerts.iter().any(|r| r.alert_id == alert.alert_id) {
+                return Ok((
+                    TestAlertOutcome {
+                        emitted: false,
+                        alert_id: Some(alert.alert_id.clone()),
+                        suppressed_in_window: 0,
+                        totals: self.counts(),
+                    },
+                    None,
+                ));
+            }
+            RateLimitDecision::Emit
+        } else {
+            self.limiter
+                .lock()
+                .map_err(|_| "security-alert rate limiter is unavailable")?
+                .evaluate(&scope, &alert, now, unix_millis().unwrap_or(0))
+        };
 
         match decision {
             RateLimitDecision::Emit => {
@@ -879,7 +999,7 @@ impl AlertEmitter {
                 );
 
                 #[cfg(feature = "local-alert-sqlite")]
-                if let Some(store) = &self.local_store {
+                if let Some(store) = self.local_store.as_ref().filter(|_| !confirmed_write) {
                     store.enqueue(alert.clone(), source_fault);
                 }
 

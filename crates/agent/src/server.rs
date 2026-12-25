@@ -1,5 +1,6 @@
 //! Bounded local-control server and graceful Unix signal handling.
 
+mod indicators;
 use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io;
@@ -171,12 +172,14 @@ fn attribution_description(
 }
 
 struct RuntimeStatus {
+    file_write: Arc<crate::file_write::Guard>,
     file_actor_source: Option<
         Arc<darkaegis_telemetry::linux::notification_identity::LinuxNotificationIdentitySource>,
     >,
     file_actor_error: Option<String>,
     file_actor_configured: bool,
     network_isolation: Arc<darkaegis_response::network_isolation::NetworkIsolator>,
+    indicators: indicators::Index,
     event_history: crate::event_history::History,
     boot_session_id: String,
     task_birth_health: Option<darkaegis_telemetry::linux::task_birth_source::TaskBirthHealthReader>,
@@ -186,6 +189,7 @@ struct RuntimeStatus {
     started_at: Instant,
     config_source: String,
     telemetry_modules: Vec<String>,
+    required_sources: Vec<darkaegis_events::MonitoringSource>,
     canonical_exec_coverage: CanonicalExecCoverageStatus,
     alerts: AlertEmitter,
     detection: DetectionEngine,
@@ -231,6 +235,7 @@ struct RuntimeStatus {
     persistence_process_capacity: usize,
     persistence_runtime: Mutex<Option<crate::persistence_evidence::Runtime>>,
     filesystem_collector_active: AtomicBool,
+    stopped_file_workers: AtomicU64,
     filesystem_events_normalized: AtomicU64,
     filesystem_kernel_queue_overflows: AtomicU64,
     filesystem_path_resolution_losses: AtomicU64,
@@ -246,6 +251,7 @@ struct RuntimeStatus {
     filesystem_temporary_execution_unconfirmed_candidates: AtomicU64,
     filesystem_temporary_execution_correlation_losses: AtomicU64,
     signal_context: SignalContextTelemetryStatus,
+    executable_digests: AtomicU64,
     signal_context_collector_active: AtomicBool,
     signal_context_process_faults_normalized: AtomicU64,
     signal_context_contexts_published: AtomicU64,
@@ -1254,6 +1260,12 @@ impl RuntimeStatus {
             .load(Ordering::Relaxed);
         network.queue_events_dropped = self.network_queue_events_dropped.load(Ordering::Relaxed);
         let mut filesystem = self.filesystem.clone();
+        let mut interrupted_sources = Vec::new();
+        let stopped = self.stopped_file_workers.load(Ordering::Relaxed);
+        if stopped != 0 {
+            interrupted_sources.push(darkaegis_events::MonitoringSource::Filesystem);
+            clear_stopped_file_scopes(&mut filesystem.effective_capture, stopped);
+        }
         filesystem.input_access = match self.input_access_health.lock() {
             Ok(health) => health.clone(),
             Err(_) => {
@@ -1324,9 +1336,16 @@ impl RuntimeStatus {
         signal_context.memory_events_normalized = self
             .signal_context_memory_events_normalized
             .load(Ordering::Relaxed);
-        signal_context.effective_capture.executable_images &= self
-            .signal_context_executable_image_active
-            .load(Ordering::Relaxed);
+        if signal_context.effective_capture.executable_images
+            && !self
+                .signal_context_executable_image_active
+                .load(Ordering::Relaxed)
+        {
+            interrupted_sources.push(darkaegis_events::MonitoringSource::SignalContext);
+            signal_context.effective_capture.executable_images = false;
+        }
+        signal_context.executable_digests = self.executable_digests.load(Ordering::Relaxed);
+        signal_context.digest_omissions = self.digest_omissions();
         signal_context.executable_image_candidates_observed = self
             .signal_context_executable_image_candidates_observed
             .load(Ordering::Relaxed);
@@ -1381,7 +1400,8 @@ impl RuntimeStatus {
             risk_scoring_available: true,
             risk_score_model_version: RISK_SCORE_MODEL_VERSION,
             download_to_execute_available: true,
-            download_to_execute_active: self.download_to_execute_active,
+            download_to_execute_active: self.download_to_execute_active
+                && filesystem.effective_capture.temporary_execution,
             root_real_uid_transition_available: true,
             root_real_uid_transition_active: self.root_real_uid_transition_active,
             effective_root_transition_available: true,
@@ -1400,7 +1420,7 @@ impl RuntimeStatus {
                 .executable_memory_fault_persistence_context_active,
             ..DetectionStatus::default()
         };
-        if self.download_to_execute_active {
+        if detection.download_to_execute_active {
             detection.download_to_execute_window_seconds =
                 Some(DEFAULT_DOWNLOAD_TO_EXECUTE_WINDOW.as_secs());
             detection.download_to_execute_capacity = Some(DEFAULT_DOWNLOAD_TO_EXECUTE_CAPACITY);
@@ -1542,6 +1562,8 @@ impl RuntimeStatus {
             uptime_seconds: self.started_at.elapsed().as_secs(),
             config_source: self.config_source.clone(),
             telemetry_modules: self.telemetry_modules.clone(),
+            required_sources: self.required_sources.clone(),
+            interrupted_sources,
             local_alerts_emitted: alert_counts.emitted,
             local_alerts_suppressed: alert_counts.suppressed,
             alert_rate_limit: self.alerts.rate_limit_status(),
@@ -2148,6 +2170,7 @@ impl RuntimeStatus {
         self.workload.observe(&event);
         self.identity_context.observe(&event);
         self.event_history.observe(&event);
+        self.indicators.observe(&event);
         if let Some(sender) = &self.event_sender {
             let _ = sender.send(EventStreamRecord::Event(Box::new(event)));
         }
@@ -2503,6 +2526,10 @@ impl RuntimeStatus {
             .contextualize_signal(&event, DEFAULT_MAX_SIGNAL_CONTEXT_ANCESTORS)
             .ok_or_else(|| "executable-image event did not produce signal context".to_owned())?;
         drop(graph);
+        if event.digest_evidence().is_some() {
+            self.executable_digests.fetch_add(1, Ordering::Relaxed);
+            self.indicators.observe(&event);
+        }
         let _previous = self
             .signal_context_executable_images_normalized
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
@@ -3455,7 +3482,8 @@ pub(crate) async fn run(loaded: LoadedConfig) -> Result<(), String> {
                 .unwrap_or_default()
                 .trim()
                 .to_owned(),
-            source.scope_ids(), source.service_scopes(),
+            source.scope_ids(),
+            source.service_scopes(),
             interpreter_config.process_capacity,
         )
     });
@@ -3837,6 +3865,12 @@ pub(crate) async fn run(loaded: LoadedConfig) -> Result<(), String> {
         identity_context.denial_identity.clone(),
     )?);
     let status = Arc::new(RuntimeStatus {
+        file_write: crate::file_write::Guard::new(
+            &loaded.config.prevention.file_write,
+            &loaded.config.agent.process_response_state_path,
+            &loaded.config.agent.socket_path,
+            socket_guard.owner_uid(),
+        ),
         file_actor_source,
         file_actor_error,
         file_actor_configured,
@@ -3844,6 +3878,7 @@ pub(crate) async fn run(loaded: LoadedConfig) -> Result<(), String> {
             &loaded.config.prevention.network_isolation,
             socket_guard.owner_uid(),
         ),
+        indicators: indicators::Index::new(&loaded.config.event_history, socket_guard.owner_uid()),
         event_history: crate::event_history::History::open(
             &loaded.config.event_history,
             socket_guard.owner_uid(),
@@ -3868,6 +3903,7 @@ pub(crate) async fn run(loaded: LoadedConfig) -> Result<(), String> {
         protection: Arc::clone(&protection),
         started_at: Instant::now(),
         config_source: loaded.source.to_string(),
+        required_sources: loaded.config.telemetry.required_sources.clone(),
         telemetry_modules: loaded
             .config
             .telemetry
@@ -3945,6 +3981,7 @@ pub(crate) async fn run(loaded: LoadedConfig) -> Result<(), String> {
         persistence_runtime: Mutex::new(persistence_runtime),
         persistence_health: Mutex::new(persistence_health),
         persistence_process_capacity: persistence_config.process_capacity,
+        stopped_file_workers: AtomicU64::new(0),
         filesystem_collector_active: AtomicBool::new(
             filesystem_telemetry.is_some()
                 || !service_unit_creation_telemetry.is_empty()
@@ -3965,6 +4002,7 @@ pub(crate) async fn run(loaded: LoadedConfig) -> Result<(), String> {
         filesystem_temporary_execution_unconfirmed_candidates: AtomicU64::new(0),
         filesystem_temporary_execution_correlation_losses: AtomicU64::new(0),
         signal_context: configured_signal_context_status(&signal_context_config),
+        executable_digests: AtomicU64::new(0),
         signal_context_collector_active: AtomicBool::new(signal_context_config.enabled),
         signal_context_process_faults_normalized: AtomicU64::new(0),
         signal_context_contexts_published: AtomicU64::new(0),
@@ -4097,6 +4135,22 @@ pub(crate) async fn run(loaded: LoadedConfig) -> Result<(), String> {
         }),
         graph_bridge_health: Mutex::new(GraphExecHealth::default()),
     });
+    let weak = Arc::downgrade(&status);
+    status
+        .file_write
+        .start(status.boot_session_id.clone(), move |finding| {
+            let Some(runtime) = weak.upgrade() else {
+                return false;
+            };
+            if let Err(error) = runtime
+                .alerts
+                .emit_detection_with_file_context(finding, None)
+            {
+                tracing::warn!(%error, "file-write finding unavailable");
+                return false;
+            }
+            true
+        });
     let max_request_bytes = loaded.config.agent.max_ipc_request_bytes;
 
     let resolved_exec_observer = if loaded.config.telemetry.resolved_exec_observer.enabled {
@@ -4350,6 +4404,28 @@ fn configured_input_access_status(
         ..Default::default()
     }
 }
+// Each worker runs once per agent lifetime. Failure of one must not be
+// concealed by the continued operation of a different file source.
+const FILE_WRITES_STOPPED: u64 = 1;
+const UNIT_CREATION_STOPPED: u64 = 2;
+const TEMPORARY_EXECUTION_STOPPED: u64 = 4;
+
+fn clear_stopped_file_scopes(capture: &mut FilesystemCaptureStatus, stopped: u64) {
+    if stopped & FILE_WRITES_STOPPED != 0 {
+        *capture = FilesystemCaptureStatus {
+            service_unit_creation: capture.service_unit_creation,
+            temporary_execution: capture.temporary_execution,
+            ..Default::default()
+        };
+    }
+    if stopped & UNIT_CREATION_STOPPED != 0 {
+        capture.service_unit_creation = false;
+    }
+    if stopped & TEMPORARY_EXECUTION_STOPPED != 0 {
+        capture.temporary_execution = false;
+    }
+}
+
 fn configured_filesystem_status(config: &FilesystemTelemetryConfig) -> FilesystemTelemetryStatus {
     FilesystemTelemetryStatus {
         attribution_loss_causes: Default::default(),
@@ -4415,6 +4491,7 @@ fn configured_signal_context_status(
             executable_images: config.enabled && config.executable_images,
             process_access: config.enabled && config.process_access,
         },
+        executable_sha256: config.enabled && config.executable_images && config.executable_sha256,
         executable_image_queue_capacity: (config.enabled && config.executable_images)
             .then_some(config.executable_image_queue_capacity),
         ..SignalContextTelemetryStatus::default()
@@ -5175,12 +5252,36 @@ async fn serve(
     let image_timing_enabled = std::env::var("DARKAEGIS_IMAGE_TIMING_PROBE")
         .is_ok_and(|value| value == "1")
         && tracing::enabled!(tracing::Level::DEBUG);
+    let measurements = status
+        .signal_context
+        .executable_sha256
+        .then(|| status.indicators.omissions.clone());
     let mut executable_image_task = executable_images.then(|| {
         tokio::spawn(async move {
+            use darkaegis_telemetry::linux::{
+                ImageMeasurement, inspect_linux_executable_image_measured,
+            };
+            let meter = measurements
+                .map(|counts| (Arc::new(Mutex::new(ImageMeasurement::default())), counts));
             while let Some(candidate) = executable_image_candidate_receiver.recv().await {
                 let pid = candidate.process.pid;
+                let meter = meter.clone();
                 let (result, timing) = match tokio::task::spawn_blocking(move || {
-                    if image_timing_enabled {
+                    if let Some((meter, counts)) = meter {
+                        let mut budget = meter.lock().unwrap_or_else(|err| err.into_inner());
+                        let mut timing = image_timing_enabled.then(Default::default);
+                        let result = inspect_linux_executable_image_measured(
+                            &candidate,
+                            &mut budget,
+                            timing.as_mut(),
+                        );
+                        if result.is_ok() {
+                            if let Some(reason) = budget.last_skip() {
+                                counts.record(reason);
+                            }
+                        }
+                        (result, timing)
+                    } else if image_timing_enabled {
                         let (result, timing) =
                             inspect_linux_executable_image_with_control_flow_timing(&candidate);
                         (result, Some(timing))
@@ -5750,6 +5851,7 @@ async fn serve(
             }
             joined = wait_filesystem_task(&mut filesystem_task), if filesystem_task_running => {
                 filesystem_task_running = false;
+                status.stopped_file_workers.fetch_or(FILE_WRITES_STOPPED, Ordering::Relaxed);
                 status.filesystem_collector_active.store(
                     service_unit_creation_task_running || temporary_execution_task_running,
                     Ordering::Relaxed,
@@ -5774,6 +5876,7 @@ async fn serve(
             }
             joined = wait_filesystem_task(&mut service_unit_creation_task), if service_unit_creation_task_running => {
                 service_unit_creation_task_running = false;
+                status.stopped_file_workers.fetch_or(UNIT_CREATION_STOPPED, Ordering::Relaxed);
                 status.filesystem_collector_active.store(
                     filesystem_task_running || temporary_execution_task_running,
                     Ordering::Relaxed,
@@ -5798,6 +5901,7 @@ async fn serve(
             }
             joined = wait_filesystem_task(&mut temporary_execution_task), if temporary_execution_task_running => {
                 temporary_execution_task_running = false;
+                status.stopped_file_workers.fetch_or(TEMPORARY_EXECUTION_STOPPED, Ordering::Relaxed);
                 status.filesystem_collector_active.store(
                     filesystem_task_running || service_unit_creation_task_running,
                     Ordering::Relaxed,
@@ -6666,6 +6770,20 @@ async fn handle_client(
                     Response::IdentityContext(status.identity_context.query(process))
                 }
             }
+            Ok(Request::DigestHunt { query }) => {
+                let agent = Arc::clone(&status);
+                match tokio::task::spawn_blocking(move || agent.hunt_digest(&query)).await {
+                    Ok(Ok(response)) => response,
+                    Ok(Err(message)) => Response::Error(ErrorResponse {
+                        code: "digest_query_unavailable".into(),
+                        message,
+                    }),
+                    Err(_) => Response::Error(ErrorResponse {
+                        code: "digest_query_unavailable".into(),
+                        message: "Local digest lookup interrupted.".into(),
+                    }),
+                }
+            }
             Ok(Request::EventHistory {
                 process,
                 before,
@@ -6764,6 +6882,9 @@ async fn handle_client(
                 Response::Protection(status.protection.details(before_sequence, true, false))
             }
 
+            Ok(Request::ProtectionWithFileWrites) => {
+                Response::FileWriteStatus(status.file_write.snapshot())
+            }
             Ok(Request::ProtectionPathDecisions { before_sequence }) => {
                 Response::Protection(status.protection.details(before_sequence, true, true))
             }

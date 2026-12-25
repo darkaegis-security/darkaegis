@@ -24,6 +24,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(2);
 
 enum Work {
     Alert(Box<SecurityAlert>, Option<Box<ProcessFaultEvent>>),
+    CommitFileDenial(Box<SecurityAlert>, SyncSender<Result<(), String>>),
     Flush(SyncSender<()>),
     Get {
         alert_id: String,
@@ -211,6 +212,26 @@ impl LocalAlertStore {
                                 }
                             }
                         }
+                        Work::CommitFileDenial(alert, reply) => {
+                            let result = (|| -> Result<(), String> {
+                                if let Some(existing) = store.get(&alert.alert_id).map_err(|e| e.to_string())? {
+                                    if existing.event_id == alert.event_id && existing.rule_id == alert.rule_id {
+                                        return Ok(());
+                                    }
+                                    return Err("file denial identity collision".into());
+                                }
+                                store.insert(&alert).map_err(|e| e.to_string())?;
+                                worker_health.committed.fetch_add(1, Ordering::Relaxed);
+                                if let Ok(rows) = store.retained_rows() {
+                                    worker_health.retained.store(rows, Ordering::Relaxed);
+                                }
+                                Ok(())
+                            })();
+                            if let Err(e) = &result {
+                                record_write_failure(&worker_health, e);
+                            }
+                            let _ = reply.send(result);
+                        }
                         Work::Flush(reply) => {
                             let _ = reply.send(());
                         }
@@ -269,6 +290,22 @@ impl LocalAlertStore {
             maintenance_interval_seconds: config.maintenance_interval_seconds,
             fault_evidence_enabled: config.fault_evidence.enabled,
         })
+    }
+
+    pub(crate) fn commit_file_denial(&self, alert: &SecurityAlert) -> Result<(), String> {
+        // An outage replay must not acknowledge an item that is only queued in RAM.
+        if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            && alert.timestamp_unix_ms
+                < (now.as_millis() as u64)
+                    .saturating_sub(u64::from(self.retention_days) * 86_400_000)
+        {
+            return Ok(());
+        }
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.sender
+            .try_send(Work::CommitFileDenial(Box::new(alert.clone()), reply))
+            .map_err(|e| e.to_string())?;
+        rx.recv_timeout(FLUSH_TIMEOUT).map_err(|e| e.to_string())?
     }
 
     pub(crate) fn enqueue(&self, alert: SecurityAlert, source_fault: Option<ProcessFaultEvent>) {

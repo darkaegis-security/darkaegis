@@ -13,7 +13,11 @@ use darkaegis_features::ProcessFeatureVector;
 use serde::{Deserialize, Serialize};
 
 /// Local control protocol version.
-pub const PROTOCOL_VERSION: u32 = 116;
+pub const PROTOCOL_VERSION: u32 = 120;
+
+pub mod coverage;
+mod indicators;
+pub use indicators::*;
 
 mod file_actor;
 pub use file_actor::FileActorSourceStatus;
@@ -107,6 +111,11 @@ pub enum Request {
         /// Exclusive upper bound, omitted on the first page.
         before_generation: Option<u64>,
     },
+    /// Owner-only exact measured file lookup.
+    DigestHunt {
+        /// Match scope and page cursor.
+        query: DigestQuery,
+    },
     /// Owner-only bounded history; no process returns health/session coverage only.
     EventHistory {
         /// Exact boot, domain, PID and birth; no PID-only history joins.
@@ -181,6 +190,8 @@ pub enum Request {
         #[serde(default)]
         before_sequence: Option<u64>,
     },
+    /// Local file-write policy and retained decisions.
+    ProtectionWithFileWrites,
     /// Owner-only execution decisions including the evaluated path approval.
     ProtectionPathDecisions {
         /// Exclusive sequence when continuing a larger result.
@@ -315,6 +326,8 @@ pub enum Response {
     NetworkIsolation(NetworkIsolationResponse),
     /// Local owner-only historical observations and explicit coverage.
     EventHistory(EventHistoryResponse),
+    /// Retained and recent local SHA-256 evidence.
+    DigestHunt(Box<DigestPage>),
     /// Audit-only workload policy status and bounded local decisions.
     WorkloadAudit(WorkloadAuditResponse),
     /// Live response preview or durable operator-response outcome.
@@ -323,6 +336,8 @@ pub enum Response {
     Status(Box<StatusResponse>),
     /// Owner-only execution permission state.
     Protection(ProtectionResponse),
+    /// Ordinary write guard readiness and recent decisions.
+    FileWriteStatus(FileWriteStatus),
     /// Severity triage; diagnostic alerts are counted separately.
     AlertPriority(AlertPriorityResponse),
     /// Result of requesting a diagnostic security alert.
@@ -515,7 +530,13 @@ pub struct StatusResponse {
     pub uptime_seconds: u64,
     /// File or built-in defaults supplying active configuration.
     pub config_source: String,
-    /// Collectors actually enabled in the running process.
+    /// Operator expectations loaded at startup. Omitted when no expectations were set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_sources: Vec<darkaegis_events::MonitoringSource>,
+    /// Runtime workers that stopped while other parts of the same source may still run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interrupted_sources: Vec<darkaegis_events::MonitoringSource>,
+    /// Collectors requested at startup. See source-specific counters for actual activity.
     pub telemetry_modules: Vec<String>,
     /// Security alerts written to the local sink since process start.
     pub local_alerts_emitted: u64,
@@ -580,6 +601,9 @@ pub struct ProcessIdentitySourceStatus {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProtectionResponse {
+    /// Optional file-write policy snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_write: Option<FileWriteStatus>,
     /// Local IPC protocol revision.
     pub protocol_version: u32,
     /// Configured mode: off, audit, or enforce.
@@ -622,6 +646,114 @@ pub struct ProtectionResponse {
     pub next_before_sequence: Option<u64>,
     /// Last sixteen local decisions, oldest first.
     pub recent: Vec<ProtectionDecision>,
+}
+
+/// Status and retained evidence of the ordinary file-write gate.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct FileWriteStatus {
+    /// Selected systemd service for readiness checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_unit: Option<String>,
+    /// Selected absolute path for readiness checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_path: Option<String>,
+    /// Configured policy mode.
+    pub mode: String,
+    /// The kernel permission program is attached to the selected identities.
+    pub active: bool,
+    /// Reason the requested policy is unavailable.
+    pub unavailable: Option<String>,
+    /// Kernel receipts lost during this agent session.
+    pub lost: u64,
+    /// Most recent persistence operation failed.
+    pub storage_error: bool,
+    /// Latest retained decisions, oldest first.
+    pub recent: Vec<FileWriteDecision>,
+}
+
+/// Permission requested at the kernel hook. Historical receipts were ordinary writes.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileWriteOperation {
+    /// Write access through a file descriptor.
+    #[default]
+    Write,
+    /// Truncate the file through a pathname or descriptor.
+    Truncate,
+    /// Move, replace or exchange a directory entry.
+    Rename,
+    /// Remove a directory entry.
+    Unlink,
+    /// Create a writable shared mapping.
+    MapSharedWrite,
+    /// Add write access to a shared mapping.
+    ProtectSharedWrite,
+}
+impl FileWriteOperation {
+    /// Operator-facing description of the permission request.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Write => "ordinary write",
+            Self::Truncate => "file truncation",
+            Self::Rename => "rename or replacement",
+            Self::Unlink => "file removal",
+            Self::MapSharedWrite => "writable shared mapping",
+            Self::ProtectSharedWrite => "shared mapping write permission upgrade",
+        }
+    }
+}
+
+/// Local receipt for a kernel permission decision. No file contents are read.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct FileWriteDecision {
+    /// Requested operation.
+    #[serde(default)]
+    pub operation: FileWriteOperation,
+    /// Boot-scoped kernel permission event identifier.
+    pub id: String,
+    /// Host receipt time, milliseconds since the Unix epoch.
+    pub observed_unix_ms: u64,
+    /// The kernel policy returned EPERM for this operation.
+    pub blocked: bool,
+    /// Configured service whose exact cgroup matched.
+    pub service_unit: String,
+    /// Administrator-selected path at attachment.
+    pub path: String,
+    /// Explanation from the evaluated policy.
+    pub reason: String,
+    /// Linux device identifier from the pinned file descriptor.
+    pub device: u64,
+    /// Inode of the selected file.
+    pub inode: u64,
+    /// Thread group ID observed in the permission hook.
+    pub pid: u32,
+    /// Kernel thread group birth time in monotonic nanoseconds, zero when unavailable.
+    pub birth_ns: u64,
+    /// Real UID captured at permission time.
+    pub uid: u32,
+    /// Real GID captured at permission time.
+    pub gid: u32,
+    /// Kernel-observed executable basename, when available.
+    pub executable: Option<String>,
+    /// Kernel device number of the executable image.
+    pub image_device: u32,
+    /// Inode of the executable image.
+    pub image_inode: u64,
+}
+
+#[cfg(test)]
+mod file_write_receipt_tests {
+    use super::*;
+    #[test]
+    fn previous_receipts_keep_their_original_meaning() {
+        let raw = serde_json::json!({"id":"older","observed_unix_ms":1,"blocked":true,
+            "service_unit":"example.service","path":"/etc/example","reason":"policy",
+            "device":1,"inode":9,"pid":20,"birth_ns":10,"uid":42,"gid":43,
+            "executable":null,"image_device":0,"image_inode":0});
+        let saved: FileWriteDecision = serde_json::from_value(raw).unwrap();
+        assert_eq!(saved.operation, FileWriteOperation::Write);
+        assert!(saved.blocked);
+    }
 }
 
 /// Persistence watermarks distinguish observed outcomes from durable history.
@@ -1375,6 +1507,15 @@ pub struct DetectionStatus {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignalContextTelemetryStatus {
+    /// Enabled separately from metadata inspection.
+    #[serde(default)]
+    pub executable_sha256: bool,
+    /// Verified main image SHA-256 observations since agent startup.
+    #[serde(default)]
+    pub executable_digests: u64,
+    /// Reasons for missing image digests, present only when enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest_omissions: Option<DigestOmissions>,
     /// Whether this daemon build provides the integrated context source.
     pub collector_available: bool,
     /// Whether the source is attached and processing events.

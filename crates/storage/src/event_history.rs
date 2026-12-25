@@ -1,6 +1,8 @@
 //! Opt-in canonical metadata journal. One writer, indexed scope queries and
 //! bounded FULL-durable batches; no arguments, file contents or packet payloads.
 use darkaegis_events::Event;
+mod digest;
+pub use digest::DigestSearch;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::{
     fs,
@@ -37,6 +39,7 @@ pub struct PreparedEvent {
     domain: String,
     source: String,
     body: String,
+    digest: Option<digest::Projection>,
     subjects: Vec<darkaegis_events::ProcessIdentity>,
 }
 impl PreparedEvent {
@@ -48,6 +51,7 @@ impl PreparedEvent {
     /// This is an admission budget, not an allocator/RSS measurement.
     pub fn queued_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
+            + self.digest.as_ref().map_or(0, |d| d.sha256.capacity())
             + self.body.capacity()
             + self.boot.capacity()
             + self.domain.capacity()
@@ -55,7 +59,13 @@ impl PreparedEvent {
             + self.subjects.capacity() * std::mem::size_of::<darkaegis_events::ProcessIdentity>()
     }
     fn cost(&self) -> u64 {
-        self.body.len() as u64 + 512
+        self.body.len() as u64
+            + 512
+            + if self.digest.is_some() {
+                digest::INDEX_COST
+            } else {
+                0
+            }
     }
 }
 
@@ -81,6 +91,7 @@ pub fn prepare(mut event: Event) -> Result<PreparedEvent> {
         boot: event.host().boot_session_id.clone(),
         domain: event.process_identity().generation_domain.as_str().into(),
         source: event_id(&event).into(),
+        digest: digest::Projection::from_event(&event),
         body,
         subjects,
     })
@@ -410,8 +421,23 @@ impl Journal {
             CREATE INDEX IF NOT EXISTS event_history_age ON events(recorded,sequence);
             CREATE TABLE IF NOT EXISTS subjects(sequence INTEGER NOT NULL REFERENCES events(sequence) ON DELETE CASCADE,boot TEXT NOT NULL,domain TEXT NOT NULL,pid INTEGER NOT NULL,birth TEXT NOT NULL,PRIMARY KEY(sequence,pid,birth,domain));
             CREATE INDEX IF NOT EXISTS event_history_scope ON subjects(boot,domain,pid,birth,sequence DESC);
+            CREATE TABLE IF NOT EXISTS image_digests(
+              sequence INTEGER PRIMARY KEY REFERENCES events(sequence) ON DELETE CASCADE,
+              sha256 TEXT NOT NULL, observed INTEGER NOT NULL, source TEXT NOT NULL, uid INTEGER, image INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS digest_lookup ON image_digests(sha256,observed DESC,source DESC);
+            CREATE INDEX IF NOT EXISTS digest_window ON image_digests(observed DESC,image,uid);
+            CREATE TABLE IF NOT EXISTS digest_upgrade(
+              singleton INTEGER PRIMARY KEY CHECK(singleton=1), high INTEGER NOT NULL,
+              boot TEXT NOT NULL, domain TEXT NOT NULL, source TEXT NOT NULL, skipped INTEGER NOT NULL);
+            INSERT OR IGNORE INTO digest_upgrade SELECT 1,coalesce(max(sequence),0),'','','',0 FROM events;
             CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY,value INTEGER NOT NULL);
             INSERT OR IGNORE INTO state VALUES('bytes',0),('retained',0),('evicted',0),('unclean',0),('dropped',0);
+            -- Retry older entries once if the first indexer ran out of event
+            -- space. Already indexed sequences never incur a second charge.
+            UPDATE digest_upgrade SET high=(SELECT coalesce(max(sequence),0) FROM events),
+              boot='',domain='',source='',skipped=0
+              WHERE skipped>0 AND NOT EXISTS (SELECT 1 FROM state WHERE key='digest_upgrade_allocated');
+            INSERT OR IGNORE INTO state VALUES('digest_upgrade_allocated',0);
             INSERT OR IGNORE INTO state VALUES('drop_queue_full',0),('drop_record_too_large',0),('drop_invalid_record',0),('drop_writer_failure',0),('drop_writer_unavailable',0);
             CREATE TABLE IF NOT EXISTS sessions(id INTEGER PRIMARY KEY AUTOINCREMENT,started INTEGER NOT NULL,ended INTEGER,clean INTEGER NOT NULL);
             PRAGMA application_id=1145128264; PRAGMA user_version=1; COMMIT;").map_err(err)?;
@@ -596,6 +622,10 @@ impl Journal {
                         ])
                         .map_err(err)?;
                     let sequence = tx.last_insert_rowid();
+                    if let Some(d) = &event.digest {
+                        tx.prepare_cached("INSERT INTO image_digests(sequence,sha256,observed,source,uid,image) VALUES(?1,?2,?3,?4,?5,?6)").map_err(err)?
+                            .execute(params![sequence,d.sha256,d.observed as i64,event.source,d.uid,d.image]).map_err(err)?;
+                    }
                     for subject in &event.subjects {
                         if let Some(birth) = subject.start_time_monotonic_ns {
                             subject_insert

@@ -5,9 +5,14 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
+mod digest;
 mod file_mutation;
 mod identity_context;
 mod interpreter_activity;
+pub use digest::{
+    DigestEvidence, EXECUTABLE_DIGEST_MAX_BYTES, ExecutableFingerprint, normalized_sha256,
+};
+mod monitoring;
 mod process_identity;
 pub use file_mutation::*;
 pub use identity_context::*;
@@ -15,6 +20,7 @@ pub use interpreter_activity::{
     InterpreterActivityEvent, InterpreterEvidence, InterpreterFileIdentity, InterpreterHandoff,
     InterpreterRuntimeProfile,
 };
+pub use monitoring::MonitoringSource;
 pub use process_identity::{AlertProcessIdentity, ProcessGenerationDomain, ProcessIdentity};
 mod alert_file_context;
 pub use alert_file_context::*;
@@ -574,6 +580,9 @@ pub struct ExecutableImageEvent {
     pub process: ProcessIdentity,
     /// Role of the image in the process.
     pub role: ExecutableImageRole,
+    /// Optional verified file measurement and its exec reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<ExecutableFingerprint>,
     /// Lossless path of the pinned image.
     pub path: FilePath,
     /// Portable executable-object format.
@@ -614,6 +623,16 @@ impl ExecutableImageEvent {
             return Err(EventValidationError::new(
                 "backing",
                 "image backing and link count require schema version 4",
+            ));
+        }
+        if self
+            .fingerprint
+            .as_ref()
+            .is_some_and(|f| !f.valid_for(self))
+        {
+            return Err(EventValidationError::new(
+                "fingerprint",
+                "invalid image digest or exec reference",
             ));
         }
         if self.backing == Some(ExecutableImageBacking::DeletedFile)
@@ -3410,6 +3429,8 @@ pub enum AlertEvidenceStepKind {
     OutboundConnection,
     /// A successful regular-file write.
     FileWritten,
+    /// Ordinary write permission evaluated by the kernel.
+    FileWritePermission,
     /// A successful execution of a matched file path.
     FileExecuted,
     /// A successful executable-memory operation.

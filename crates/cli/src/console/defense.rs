@@ -55,6 +55,9 @@ pub(super) fn summary(app: &App) -> Vec<String> {
             safe(app.protection_error.as_deref().unwrap_or("not reported"))
         ),
     });
+    if let Some(w) = app.protection.as_ref().and_then(|p|p.file_write.as_ref()) {
+        rows.push(crate::behavior_policy::file_write_heading(w));
+    }
     if let Some(w) = &app.workload {
         let label = |p: &Option<darkaegis_protocol::BehaviorPolicyStatus>| {
             p.as_ref()
@@ -109,6 +112,10 @@ pub(super) fn summary(app: &App) -> Vec<String> {
 }
 pub(super) fn lines(app: &App) -> Vec<String> {
     let mut rows = summary(app);
+    if let Some(w) = app.protection.as_ref().and_then(|p|p.file_write.as_ref()) {
+        rows.extend(crate::behavior_policy::file_write_lines(w).into_iter().skip(1).map(|s|safe(&s)));
+    }
+
     rows.extend([
         String::new(),
         "CONTROLS".into(),

@@ -3,6 +3,8 @@
 mod activity;
 mod defense;
 mod file_activity;
+mod follow_up;
+mod indicators;
 mod model;
 mod overview;
 mod render;
@@ -90,6 +92,7 @@ pub(crate) fn run(socket: &Path) -> Result<(), String> {
         })
         .map_err(|error| format!("cannot start console input: {error}"))?;
     let mut app = App::new();
+    app.follow_up.socket = socket.clone();
     app.service_restart_available = socket == Path::new(DEFAULT_SOCKET_PATH);
     let initial_area = screen
         .size()

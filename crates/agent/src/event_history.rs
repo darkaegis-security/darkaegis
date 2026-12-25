@@ -436,6 +436,12 @@ fn run_worker(
     let mut batch_limit = 64;
     let mut deadline = Instant::now() + Duration::from_secs(1);
     let mut save_due = Instant::now() + Duration::from_secs(1);
+    // Do optional index maintenance on the existing writer. Stop waking for
+    // it once complete, and defer it when the capture queue is under pressure.
+    let mut index_due = journal
+        .digest_progress()
+        .map_or(true, |p| p.0)
+        .then(Instant::now);
     let refresh = |journal: &darkaegis_storage::event_history::Journal| -> Result<(), String> {
         let stats = journal.stats(now_ms())?;
         let mut v = view.lock().unwrap_or_else(|e| e.into_inner());
@@ -507,6 +513,9 @@ fn run_worker(
         };
         if batch.is_empty() && snapshot() != saved {
             timeout = timeout.min(save_due.saturating_duration_since(Instant::now()));
+        }
+        if let Some(due) = index_due {
+            timeout = timeout.min(due.saturating_duration_since(Instant::now()));
         }
         match receiver.recv_timeout(timeout) {
             Ok(Command::Event(event)) => {
@@ -586,6 +595,25 @@ fn run_worker(
                 save(&mut journal, total, &causes)?;
                 return journal.close(now_ms());
             }
+        }
+        if index_due.is_some_and(|due| Instant::now() >= due) {
+            let busy = accounting.lock().unwrap_or_else(|e| e.into_inner()).pending
+                > WORKER_BATCH_EVENTS as u64;
+            index_due = match if busy {
+                Ok(true)
+            } else {
+                journal.index_legacy_digests(now_ms())
+            } {
+                Ok(false) => None,
+                Ok(true) => Some(Instant::now() + Duration::from_secs(1)),
+                Err(_) => {
+                    tracing::warn!(
+                        event = "digest_upgrade_delayed",
+                        "historical digest indexing deferred"
+                    );
+                    Some(Instant::now() + Duration::from_secs(60))
+                }
+            };
         }
         if Instant::now() >= save_due {
             let current = snapshot();

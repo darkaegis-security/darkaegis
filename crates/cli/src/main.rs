@@ -3,9 +3,11 @@
 mod args;
 mod behavior_policy;
 mod client;
+mod coverage;
 mod console;
 mod evidence_story;
 mod identity_context;
+mod indicators;
 mod maintenance;
 #[cfg(target_os = "linux")]
 mod maintenance_transaction;
@@ -13,6 +15,7 @@ mod network_isolation;
 #[cfg(target_os = "linux")]
 mod package_evidence;
 mod process_response;
+mod follow_up;
 mod rarity_context;
 mod recording_health;
 mod runtime_approval;
@@ -51,10 +54,35 @@ use style::OutputStyle;
 const LOCAL_STORE_MAIN_FILE_SCOPE: &str = "Rollback journal and filesystem overhead are outside this SQLite main-file cap; DarkAegis does not enforce an aggregate disk quota.";
 
 fn config_check_json(config: &Config, source: &str) -> serde_json::Value {
+    let requested = config.telemetry.enabled_modules();
+    let unmet = config.telemetry.required_sources.iter()
+        .filter(|source| !requested.contains(&source.as_str()))
+        .collect::<Vec<_>>();
     let mut result = serde_json::json!({
         "valid": true,
         "schema_version": config.schema_version,
         "source": source,
+        "monitoring_preview": {
+            "requested": requested,
+            "required": config.telemetry.required_sources,
+            "required_but_disabled": unmet,
+            "runtime_verified": false,
+            "process_arguments": config.telemetry.process_arguments.enabled,
+            "summary_store": config.alert_history.state_path.is_some(),
+            "activity_retention_hours": config.event_history.enabled.then_some(config.event_history.retention_hours),
+            "execution_receipts": config.prevention.execution.decision_store_path.is_some(),
+            "configured_modes": {
+                "execution": config.prevention.execution.mode,
+                "file_write": config.prevention.file_write.mode,
+                "behavior_response": config.prevention.behavior_response.mode,
+                "named_response_modes": config.prevention.workload_profiles.values()
+                    .map(|p| p.behavior_response.mode).collect::<Vec<_>>(),
+                "isolation_control": config.prevention.network_isolation.enabled,
+            },
+            "full_alert_store": config.local_alert_store.enabled,
+            "activity_store": config.event_history.enabled,
+            "activity_limit_bytes": config.event_history.enabled.then_some(config.event_history.max_bytes),
+        },
     });
     if config.local_alert_store.enabled {
         result["local_alert_store_limit"] = serde_json::json!({
@@ -196,6 +224,9 @@ fn execute(command: Command, style: OutputStyle) -> Result<(), String> {
             style.success(),
             style.reset()
         ),
+        Command::Coverage { socket_path, json, verify_process } => {
+            coverage::run(&socket_path, json, verify_process)?;
+        }
         Command::Status { socket_path, json } => {
             let status = client::query_status(&socket_path)?;
             if json {
@@ -209,8 +240,13 @@ fn execute(command: Command, style: OutputStyle) -> Result<(), String> {
                 write_human_status(&mut io::stdout().lock(), &status, style)?;
             }
         }
+        Command::Digest { watch, arguments } => indicators::run(watch, arguments)?,
+        Command::FollowUp { arguments } => follow_up::run(arguments)?,
         Command::Response { arguments } => process_response::run(arguments)?,
         Command::Isolation { arguments } => network_isolation::run(arguments)?,
+        Command::RequireFileWrite {unit,path,socket_path} => {
+            client::require_file_write(&socket_path,&unit,&path)?;
+        }
         Command::Protection { socket_path, json } => {
             let protection = client::query_protection(&socket_path)?;
             if json {
@@ -227,6 +263,9 @@ fn execute(command: Command, style: OutputStyle) -> Result<(), String> {
                     style.reset(),
                     protection.active
                 );
+                if let Some(w) = &protection.file_write {
+                    for line in behavior_policy::file_write_lines(w) { println!("{line}"); }
+                }
                 println!("Policy version: {}", protection.policy_version);
                 if let Some(label) = &protection.policy_label {
                     println!("Policy label: {label}");
@@ -332,6 +371,34 @@ fn execute(command: Command, style: OutputStyle) -> Result<(), String> {
                     style.reset(),
                     loaded.source
                 );
+                let requested = loaded.config.telemetry.enabled_modules();
+                if requested.is_empty() {
+                    println!("No collectors requested. Diagnostics can still be emitted.");
+                } else {
+                    println!("Requested collectors · {}", requested.join(", "));
+                }
+                for required in &loaded.config.telemetry.required_sources {
+                    if !requested.contains(&required.as_str()) {
+                        println!("Required but disabled · {}", required.as_str());
+                    }
+                }
+                let cfg = &loaded.config;
+                let on = |enabled| if enabled { "on" } else { "off" };
+                println!("Process arguments {} · summary checkpoints {} · full alerts {} · activity {}",
+                    on(cfg.telemetry.process_arguments.enabled), on(cfg.alert_history.state_path.is_some()),
+                    on(local_store.enabled), on(cfg.event_history.enabled));
+                if cfg.event_history.enabled {
+                    println!("Activity limit · up to {} hours or {} bytes, whichever comes first",
+                        cfg.event_history.retention_hours, cfg.event_history.max_bytes);
+                }
+                let policy = &cfg.prevention;
+                println!("Configured modes · execution {:?} · file writes {:?} · behavior {:?} · isolation control {}",
+                    policy.execution.mode, policy.file_write.mode, policy.behavior_response.mode,
+                    on(policy.network_isolation.enabled));
+                for (name, profile) in &policy.workload_profiles {
+                    println!("Service policy {name} · behavior {:?}", profile.behavior_response.mode);
+                }
+                println!("File preview only. Check live monitoring with dactl coverage and current response mode with dactl protection.");
                 if local_store.enabled {
                     println!(
                         "{}Local alert storage limit:{} {} bytes (SQLite main file only). {}",
@@ -365,6 +432,7 @@ fn execute(command: Command, style: OutputStyle) -> Result<(), String> {
                     style.command(),
                     style.reset()
                 );
+                println!("Diagnostic only. Check actual monitoring with dactl coverage.");
                 println!(
                     "{}Inspect it with:{} {}dactl alerts recent{}",
                     style.label(),
@@ -1018,6 +1086,9 @@ fn write_human_status(
             style.success(),
             style.reset()
         )?;
+        let report = darkaegis_protocol::coverage::CoverageReport::from_status(status);
+        writeln!(output, "{} · dactl coverage for details", coverage::summary(&report))?;
+        writeln!(output, "{}", coverage::restart(&report))?;
         writeln!(
             output,
             "{}Version:{} {}",

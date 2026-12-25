@@ -7,6 +7,7 @@
 ```sh
 dactl version
 sudo dactl status
+sudo dactl coverage
 sudo dactl alerts test --severity informational --json
 sudo dactl console
 ```
@@ -20,8 +21,33 @@ The test command emits a labeled diagnostic and returns its alert ID. Press **2*
 | **3** | Processes | Browse observed processes. Press **Enter** on one to see its related alerts. |
 | **4** | Health | Check collector availability, storage status and loss counters. |
 | **5** | Defense | Review execution decisions, process responses and network isolation. |
+| **6** | Hash search | Search measured files and manage [advisory watches](digest-hunting.md). |
 
 Use the arrows or **j** and **k** to move, **Esc** to return one level, **?** or **F1** for key bindings, and **q** to quit. The footer shows actions for your current view.
+
+## Verify monitoring
+
+Run `sudo dactl coverage` to compare the active configuration with the sources the agent can observe. Press **1** for the console summary or **4** for source details, rule inputs and restart history.
+
+| Result | Meaning |
+| --- | --- |
+| Monitoring not configured | The starter has no primary sources selected or required. |
+| Incomplete | A source is required but off, waiting for a service, unsupported or inactive. |
+| Degraded | Sources are attached but the agent reported losses or an impaired dependency. Review **Health**. |
+| Active | All selected sources report attachment. An idle source has seen no matching events this run. |
+| Unknown | Refresh the local status and investigate any read or service error. |
+
+For an optional live test after enabling process monitoring, run the following command.
+
+```sh
+sudo dactl coverage --verify-process --json
+```
+
+The check listens for its own short-lived `dactl version` child. It requires the expected PID, parent and current boot, a valid execution event and a successful child exit. A verified result gives you the observation time and event ID. The status sample precedes the child. Run `sudo dactl coverage` again to refresh it.
+
+An unconfirmed check exits nonzero. When process collection is off the check skips the child. The ordinary command returns a readable report even when coverage is incomplete, so inspect `state` in scripts. This tests local process observation only. A diagnostic alert can still succeed with collection off.
+
+Before restarting, review `restart`, `activity_health` and `execution_receipts`. Compare cumulative omissions between samples to spot new gaps. Pending activity still awaits a commit. In Alerts, press **m** to find saved full findings after the recent inbox clears.
 
 ## Review an APT update
 
@@ -47,6 +73,21 @@ Suppose **Execution from temporary path** appears in the queue. An installer may
 4. **Check related findings.** Return to the row and press **g** for alerts tied to the same process generation. Use **i** on a selected row for observed process features. A score or severity can help you prioritize. The evidence and the host's expected workload determine your assessment.
 
 If an alert has no exact process identity, ancestry or related-process views may be unavailable. A retained alert can also outlive the live graph. **m** in Alerts switches between summaries and the optional full-alert store. The agent's event history separately controls how much older activity **w** can recover. [Evidence retention settings](darkaegis-agent.md#decide-what-should-survive-a-restart)
+
+## Resume an investigation
+
+Press **b** in full alert detail to bookmark the finding and add an optional
+handoff note. In Alerts, press **B** to see saved follow-ups. **Enter** resumes
+the selected finding and **l** lists matching response receipts. Bookmarks
+stay on the machine. The original evidence can still expire. See
+[Local follow-up](local-follow-up.md) for the commands and storage limits.
+
+## Look for the same file under other names
+
+Press **6** and **/** to search by a complete SHA-256. Press **+** on the
+results to watch for future observations. You can also run
+`sudo dactl hunt sha256 HASH` and `sudo dactl watch list`.
+See [SHA-256 hunting](digest-hunting.md) for the settings and coverage limits.
 
 ## Find the same evidence from the command line
 
@@ -83,3 +124,9 @@ State-changing operations are separate commands. Process termination requires an
 ## When evidence is missing
 
 If the console reports `process_not_observed`, check **4 Health** and the collection and retention settings. A restart clears the live graph, and earlier activity may never have been captured or may have expired. If arguments or credentials are absent, record them as unknown. For a connection error, use `sudo dactl status` to check access to the default socket. If the host uses a custom socket, try `sudo dactl status --socket PATH` with its configured path.
+
+### File-write decisions
+
+Run `sudo dactl protection` or press **5** in the console. **Would block file write** identifies an Audit match. **File write blocked** identifies a kernel denial. Use `sudo dactl protection --json` for file and executable identities and the source event ID. With full-alert storage enabled, use `sudo dactl alerts history --source-event-id EVENT_ID` to find the corresponding alert.
+
+`dactl protection require-file-write UNIT /absolute/file` succeeds when the agent reports an active Enforce guard for that exact service and file. It can run as a systemd pre-start check with access to the owner-only socket. A configuration mismatch, unavailable hook, missing independent guard or expired wait fails the check.

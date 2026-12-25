@@ -19,6 +19,7 @@ pub const BOOT_SCOPED_SOURCE_FAMILIES: &[&str] = &[
     "interpreter",
     "identity",
     "mutation",
+    "file_permission",
 ];
 
 /// Extract the boot scope carried by a canonical Linux source identifier.

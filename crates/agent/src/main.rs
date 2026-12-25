@@ -3,6 +3,7 @@
 mod alert_rate_limit;
 #[cfg(feature = "local-alert-sqlite")]
 mod alert_store;
+mod file_write;
 mod alerts;
 mod args;
 mod authorization;
@@ -20,8 +21,21 @@ use std::process::ExitCode;
 use args::{Args, StartupAction};
 use darkaegis_common::config::Config;
 
+fn main() -> ExitCode {
+    if std::env::args_os().skip(1).eq([std::ffi::OsString::from(file_write::continuity::ARG)]) {
+        return match file_write::continuity::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("file guard: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    agent_main()
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn agent_main() -> ExitCode {
     let action = match Args::parse(std::env::args_os().skip(1)) {
         Ok(action) => action,
         Err(error) => {

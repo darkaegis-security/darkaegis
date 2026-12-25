@@ -242,6 +242,8 @@ pub(super) enum ReadQuery {
         process: Option<AlertProcessFilter>,
     },
     Detail(String),
+    Digest(Option<darkaegis_protocol::DigestQuery>),
+    FollowUpReceipts(crate::follow_up::Bookmark),
     FaultEvidence {
         alert_id: String,
         event_id: String,
@@ -337,6 +339,8 @@ pub(super) enum Data {
     ),
     Alerts(AlertPage),
     Detail(Box<AlertDetailResponse>, Vec<String>),
+    Digest(Result<super::indicators::ResultSet, String>),
+    FollowUpReceipts(Result<crate::follow_up::Receipts, String>),
     FaultEvidence(Box<FaultEvidenceResponse>),
     Processes(Box<ProcessTreePageResponse>),
     Features(Box<ProcessFeaturesResponse>),
@@ -782,6 +786,10 @@ pub(super) fn query_cancellable(
                 retention: retention.unwrap_or(AlertRetention::CurrentAgentRun),
             }))
         }
+        ReadQuery::Digest(q) => Ok(Data::Digest(super::indicators::load(socket, q.as_ref()))),
+        ReadQuery::FollowUpReceipts(book) => Ok(Data::FollowUpReceipts(
+            super::follow_up::receipts(socket, book),
+        )),
         ReadQuery::Detail(id) => client::show_alert(socket, id).map(|value| {
             #[cfg(target_os = "linux")]
             let lines = {
@@ -982,6 +990,8 @@ pub(super) fn query_cancellable(
 }
 
 pub(super) struct App {
+    pub hunt: super::indicators::Panel,
+    pub follow_up: super::follow_up::Panel,
     pub defense_checked: Option<Instant>,
     pub defense_responses: Option<darkaegis_protocol::ProcessResponse>,
     pub defense_error: Option<String>,
@@ -1078,6 +1088,8 @@ pub(super) struct App {
 impl App {
     pub fn new() -> Self {
         Self {
+            hunt: super::indicators::Panel::default(),
+            follow_up: super::follow_up::Panel::default(),
             defense_checked: None,
             defense_responses: None,
             defense_error: None,
@@ -1164,6 +1176,12 @@ impl App {
     }
 
     pub fn query(&self) -> ReadQuery {
+        if self.hunt.visible {
+            return ReadQuery::Digest(self.hunt.query.clone());
+        }
+        if let Some(book) = self.follow_up.pending() {
+            return ReadQuery::FollowUpReceipts(book);
+        }
         if let Some(process) = &self.activity_process {
             let alert_id = (self.view == View::Alerts)
                 .then(|| {
@@ -1250,6 +1268,9 @@ impl App {
 
     /// An ancestry view is an explicit, sequential read, not a poll loop.
     pub fn auto_refresh(&self) -> bool {
+        if self.hunt.visible || self.follow_up.visible() {
+            return false;
+        }
         self.activity_process.is_none()
             && self.feature_process.is_none()
             && self.ancestry_process.is_none()
@@ -1283,6 +1304,10 @@ impl App {
                 }
             }
             Err(error) => {
+                if self.follow_up.resumed.is_some() && matches!(self.query(), ReadQuery::Detail(_)) {
+                    self.detail = None;
+                    self.package_evidence_lines.clear();
+                }
                 if matches!(self.view, View::Overview | View::Health | View::Defense) {
                     self.priority = None;
                     self.priority_checked = None;
@@ -1368,7 +1393,17 @@ impl App {
                     }
                 }
             }
+            Ok(Data::Digest(result)) => self.hunt.received(result),
+            Ok(Data::FollowUpReceipts(result)) => self.follow_up.received(result),
             Ok(Data::Detail(value, lines)) => {
+                if let Some(book)=&self.follow_up.resumed {
+                    if let Err(error)=book.verify(&value.alert) {
+                        self.detail=None;
+                        self.package_evidence_lines.clear();
+                        self.error=Some(error);
+                        return;
+                    }
+                }
                 self.detail = Some(value);
                 self.package_evidence_lines = lines;
             }
@@ -1641,7 +1676,10 @@ impl App {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    fn changed(&mut self) {
+    pub(super) fn changed(&mut self) {
+        if self.follow_up.resumed.as_ref().is_some_and(|b|Some(&b.alert_id)!=self.detail_id.as_ref()) {
+            self.follow_up.resumed=None;
+        }
         self.revision = self.revision.wrapping_add(1);
         self.error = None;
         self.scroll = 0;
@@ -1692,6 +1730,10 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return true;
         }
+        if self.hunt.visible {
+            return super::indicators::key(self, key);
+        }
+        if let Some(quit)=super::follow_up::key(self,key){return quit;}
         if self.isolation_duration.is_some() || self.isolation_reason.is_some() {
             if key.kind != KeyEventKind::Press {
                 return false;
@@ -1913,6 +1955,14 @@ impl App {
                 }
                 _ => {}
             }
+            return false;
+        }
+        if key.code == KeyCode::Char('6') && key.kind == KeyEventKind::Press {
+            self.confirm_behavior_mode = None;
+            self.confirm_protection_mode = None;
+            self.confirm_service_restart_at = None;
+            self.hunt.visible = true;
+            self.changed();
             return false;
         }
         if self.fault_evidence_id.is_some() {

@@ -165,6 +165,8 @@ impl Default for Config {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct PreventionConfig {
+    /// Restrict ordinary writes from one configured service to one file.
+    pub file_write: FileWritePolicy,
     /// Additional named service policies, up to eight service scopes including the legacy profile; every profile has independent controls and evidence paths.
     pub workload_profiles: WorkloadProfileCatalog,
     /// Explicit leased network containment; disabled unless locally configured.
@@ -175,6 +177,38 @@ pub struct PreventionConfig {
     pub workload: WorkloadAuditConfig,
     /// Local execution policy, disabled unless explicitly configured.
     pub execution: ExecutionPreventionConfig,
+}
+
+/// First-write permission policy for one service cgroup and one file identity.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct FileWritePolicy {
+    /// Off detaches the guard, Audit records matching changes, and Enforce denies writes, truncation, replacement, removal and new writable shared mappings.
+    pub mode: ExecutionPreventionMode,
+    /// Exact service directly under system.slice, for example example.service.
+    pub service_unit: String,
+    /// Absolute path of the existing regular file to protect. Its parent directories must be root-managed.
+    pub path: Option<PathBuf>,
+    /// Optional printable explanation included in findings.
+    pub reason: Option<String>,
+}
+
+impl FileWritePolicy {
+    fn validate(&self) -> Result<(), ConfigError> {
+        let active = self.mode != ExecutionPreventionMode::Off;
+        let unit = &self.service_unit;
+        if (active || !unit.is_empty()) && (unit.len() > 128 || !unit.ends_with(".service")
+            || unit.starts_with('-') || unit == ".service" || !unit.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.@".contains(&b))) {
+            return Err(ConfigError::Validation("prevention.file_write.service_unit requires an exact system service name".into()));
+        }
+        if (active && self.path.is_none()) || self.path.as_ref().is_some_and(|p| !mutation_path(p,512)) {
+            return Err(ConfigError::Validation("prevention.file_write.path requires an absolute file path without traversal".into()));
+        }
+        if self.reason.as_ref().is_some_and(|r| r.trim().is_empty() || r.len()>160 || r.chars().any(char::is_control)) {
+            return Err(ConfigError::Validation("prevention.file_write.reason must be 1–160 printable bytes".into()));
+        }
+        Ok(())
+    }
 }
 
 /// Stable profile IDs mapped to independently scoped policies.
@@ -1199,6 +1233,14 @@ impl Config {
 
     /// Validates all cross-field and security-sensitive configuration invariants.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        for (index, source) in self.telemetry.required_sources.iter().enumerate() {
+            if self.telemetry.required_sources[..index].contains(source) {
+                return Err(ConfigError::Validation(format!(
+                    "telemetry.required_sources contains duplicate source {}",
+                    source.as_str()
+                )));
+            }
+        }
         self.telemetry
             .interpreter_evidence
             .validate(&self.telemetry)?;
@@ -1222,6 +1264,7 @@ impl Config {
             ));
         }
 
+        self.prevention.file_write.validate()?;
         self.prevention.execution.validate()?;
         self.prevention.network_isolation.validate()?;
         self.prevention.workload.validate()?;
@@ -2169,6 +2212,8 @@ pub enum LogFormat {
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct TelemetryConfig {
+    /// Expected evidence sources, independent of collector enablement and response.
+    pub required_sources: Vec<darkaegis_events::MonitoringSource>,
     /// Default-Off selected file mutations with exact operation-time attribution.
     #[serde(default)]
     pub persistence_evidence: PersistenceEvidenceConfig,
@@ -2211,6 +2256,7 @@ pub struct TelemetryConfig {
 impl Default for TelemetryConfig {
     fn default() -> Self {
         Self {
+            required_sources: Vec::new(),
             persistence_evidence: PersistenceEvidenceConfig::default(),
             interpreter_evidence: InterpreterEvidenceConfig::default(),
             identity_context: IdentityContextConfig::default(),
@@ -2694,6 +2740,8 @@ pub struct SignalContextTelemetryConfig {
     pub memory_activity: bool,
     /// Inspect successful process executions for main-image ELF hardening metadata.
     pub executable_images: bool,
+    /// Measure a pinned main image when it matches the executing kernel file.
+    pub executable_sha256: bool,
     /// Collect successful cross-process access operations without their content.
     pub process_access: bool,
     /// Capacity of the userspace executable-image enrichment queue.
@@ -2708,6 +2756,7 @@ impl Default for SignalContextTelemetryConfig {
             privilege_changes: true,
             memory_activity: false,
             executable_images: false,
+            executable_sha256: false,
             process_access: false,
             executable_image_queue_capacity: DEFAULT_EXECUTABLE_IMAGE_QUEUE_CAPACITY,
         }
@@ -2716,6 +2765,11 @@ impl Default for SignalContextTelemetryConfig {
 
 impl SignalContextTelemetryConfig {
     fn validate(&self) -> Result<(), ConfigError> {
+        if self.executable_sha256 && !(self.enabled && self.executable_images) {
+            return Err(ConfigError::Validation(
+                "telemetry.signal_context.executable_sha256 requires enabled signal_context and executable_images".to_owned(),
+            ));
+        }
         if self.enabled
             && !self.process_faults
             && !self.privilege_changes
@@ -3158,5 +3212,43 @@ impl Error for ConfigError {
             Self::Read { source, .. } => Some(source),
             Self::Parse { .. } | Self::Validation(_) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod file_write_policy_tests {
+    use super::*;
+
+    #[test]
+    fn file_write_is_off_without_a_selector_and_independent_of_execution_mode() {
+        let mut config=Config::default();
+        assert_eq!(config.prevention.file_write.mode,ExecutionPreventionMode::Off);
+        config.prevention.file_write=FileWritePolicy {
+            mode:ExecutionPreventionMode::Enforce,
+            service_unit:"example.service".into(),
+            path:Some("/etc/example.conf".into()),
+            reason:Some("Selected policy".into()),
+        };
+        assert!(config.validate().is_ok());
+        assert_eq!(config.prevention.execution.mode,ExecutionPreventionMode::Off);
+    }
+
+    #[test]
+    fn file_write_requires_an_exact_service_and_existing_file_selector_when_enabled() {
+        let mut p=FileWritePolicy{mode:ExecutionPreventionMode::Audit,..Default::default()};
+        assert!(p.validate().is_err());
+        p.service_unit="writer.service".into();
+        assert!(p.validate().is_err());
+        for path in ["relative","/etc/../tmp/test","/"] {
+            p.path=Some(path.into());
+            assert!(p.validate().is_err());
+        }
+        p.path=Some("/etc/example.conf".into());
+        for unit in ["*.service","group/writer.service","writer.timer"] {
+            p.service_unit=unit.into();
+            assert!(p.validate().is_err());
+        }
+        p.service_unit="writer.service".into();p.reason=Some("bad\nline".into());
+        assert!(p.validate().is_err());
     }
 }

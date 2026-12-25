@@ -2246,6 +2246,7 @@ mod tests {
         metadata: Option<LinuxExecutableImageMetadata>,
     ) -> Event {
         Event::ExecutableImage(ExecutableImageEvent {
+            fingerprint: None,
             schema_version: EXECUTABLE_IMAGE_EVENT_SCHEMA_VERSION,
             event_id: format!("image:boot:{source_monotonic_ns}:{}", process.pid,),
             timestamp: EventTimestamp {

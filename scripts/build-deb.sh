@@ -4,7 +4,7 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
-version=0.0.1~eval3~rc3
+version=0.0.1~eval3~rc4
 arch=$(dpkg --print-architecture)
 if [[ $arch != amd64 || $(uname -m) != x86_64 ]]; then
     echo "The evaluation package currently targets native Debian/Ubuntu amd64." >&2
@@ -47,6 +47,7 @@ build_object ebpf/exec-source/exec_arguments.bpf.c darkaegis-exec-arguments.bpf.
 build_object ebpf/identity-source/task_birth_source.bpf.c darkaegis-task-birth.bpf.o
 build_object ebpf/file-actor/file_actor.bpf.c darkaegis-file-actor.bpf.o
 build_object ebpf/exec-source/interpreter_evidence.bpf.c darkaegis-interpreter-evidence.bpf.o
+build_object ebpf/exec-source/file_write_guard.bpf.c darkaegis-file-write.bpf.o
 build_object ebpf/exec-source/persistence_mutation.bpf.c darkaegis-persistence-mutation.bpf.o
 install -Dm 0755 packaging/apt/apt-review "$tree/usr/lib/darkaegis/apt-review"
 install -Dm 0644 packaging/apt/80darkaegis-review "$tree/etc/apt/apt.conf.d/80darkaegis-review"
@@ -55,9 +56,18 @@ install -Dm 0644 packaging/darkaegis.toml "$tree/etc/darkaegis/darkaegis.toml"
 install -Dm 0644 packaging/systemd/darkaegis-agent.service "$tree/usr/lib/systemd/system/darkaegis-agent.service"
 install -m 0644 README.md LICENSE.md PERSONAL-USE-GRANT.md "$docs/"
 install -d "$docs/guides" "$docs/examples" "$docs/ebpf-source"
-install -m 0644 guides/darkaegis-agent.md guides/dactl.md "$docs/guides/"
-install -m 0644 packaging/examples/*.toml "$docs/examples/"
-cp -r ebpf/{exec-source,file-actor,identity-source} "$docs/ebpf-source/"
+install -m 0644 guides/darkaegis-agent.md guides/dactl.md guides/local-follow-up.md guides/digest-hunting.md "$docs/guides/"
+# Only distribute the shipped examples and collector sources. Local configs,
+# editor backups and files added to these directories stay out of the package.
+install -m 0644 packaging/examples/{local-alert-store,local-metadata,process-only}.toml "$docs/examples/"
+for source in \
+    exec-source/{current_exec,exec_arguments,file_write_guard,graph_exec}.bpf.c \
+    exec-source/{interpreter_evidence,interpreter_input,persistence_mutation}.bpf.c \
+    exec-source/{pre_exec_image,pre_exec_target,script_launch}.bpf.c \
+    file-actor/{COPYING,file_actor.bpf.c} \
+    identity-source/{COPYING,task_birth_source.bpf.c}; do
+    install -Dm 0644 "ebpf/$source" "$docs/ebpf-source/$source"
+done
 install -Dm 0644 vendor/libsqlite3-sys-*/LICENSE "$docs/licenses/libsqlite3-sys"
 
 # Record the minimum glibc symbol version required by these native binaries.

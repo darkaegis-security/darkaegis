@@ -115,6 +115,42 @@ pub(crate) fn query_identity_context(
     }
 }
 
+pub(crate) fn query_digest(
+    socket_path: &Path,
+    query: &darkaegis_protocol::DigestQuery,
+) -> Result<darkaegis_protocol::DigestPage, String> {
+    if !query.valid() {
+        return Err("Invalid SHA-256 query.".into());
+    }
+    match exchange(
+        socket_path,
+        Request::DigestHunt {
+            query: query.clone(),
+        },
+    )? {
+        Response::DigestHunt(page) if page.protocol_version == PROTOCOL_VERSION => {
+            if page.sha256 != query.sha256
+                || page.hits.len() > usize::from(query.limit)
+                || page.hits.windows(2).any(|p| p[0].cursor <= p[1].cursor)
+                || page.hits.iter().any(|h| !query.selects(h))
+                || page
+                    .next
+                    .as_ref()
+                    .is_some_and(|n| page.hits.last().is_none_or(|h| &h.cursor != n))
+            {
+                return Err("Agent returned inconsistent digest evidence.".into());
+            }
+            Ok(*page)
+        }
+        Response::DigestHunt(page) => Err(protocol_mismatch(page.protocol_version)),
+        Response::Error(e) => Err(format!(
+            "Digest lookup unavailable ({}): {}",
+            e.code, e.message
+        )),
+        _ => Err("Agent returned an unrelated digest response.".into()),
+    }
+}
+
 pub(crate) fn query_event_history(
     socket_path: &Path,
     process: Option<darkaegis_protocol::AlertProcessFilter>,
@@ -161,11 +197,12 @@ pub(crate) fn query_status(socket_path: &Path) -> Result<StatusResponse, String>
     match exchange(socket_path, Request::Status)? {
         Response::Status(status) if status.protocol_version == PROTOCOL_VERSION => Ok(*status),
         Response::Status(status) => Err(protocol_mismatch(status.protocol_version)),
-        Response::Protection(_)
+        Response::FileWriteStatus(_) | Response::Protection(_)
         | Response::NetworkIsolation(_)
         | Response::ProcessResponse(_)
         | Response::IdentityContext(_)
         | Response::EventHistory(_)
+        | Response::DigestHunt(_)
         | Response::WorkloadAudit(_) => {
             Err("agent returned a protection response to a status request".to_owned())
         }
@@ -264,6 +301,37 @@ pub(crate) fn set_behavior_profile_mode(
     }
 }
 
+/// Used as an explicit service startup prerequisite on hosts requiring file protection.
+pub(crate) fn require_file_write(socket: &Path, unit: &str, path: &Path) -> Result<(),String> {
+    let deadline=std::time::Instant::now()+Duration::from_secs(10);
+    loop {
+        match exchange(socket, Request::ProtectionWithFileWrites) {
+            Ok(Response::FileWriteStatus(s)) => {
+                if s.mode!="enforce" || s.service_unit.as_deref()!=Some(unit)
+                    || s.protected_path.as_deref().map(Path::new)!=Some(path) {
+                    return Err("active Enforce policy for the requested service and file is required".into());
+                }
+                if let Some(reason)=s.unavailable {return Err(reason);}
+                if s.active {return Ok(());}
+            }
+            Ok(_) => return Err("agent does not report file-write readiness".into()),
+            Err(reason) if std::time::Instant::now()>=deadline => return Err(reason),
+            Err(_) => {}
+        }
+        if std::time::Instant::now()>=deadline {return Err("file-write policy attachment timed out".into());}
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+// Coverage only needs a synchronization watermark. Avoid paging through
+// detailed decisions and their private annotations to obtain it.
+pub(crate) fn receipt_status(socket: &Path) -> Option<darkaegis_protocol::ProtectionDecisionStore> {
+    match exchange(socket, Request::Protection).ok()? {
+        Response::Protection(p) if p.protocol_version == PROTOCOL_VERSION => Some(p.decision_store),
+        _ => None,
+    }
+}
+
 pub(crate) fn query_protection(socket_path: &Path) -> Result<ProtectionResponse, String> {
     let mut with_approval = true;
     let mut with_reason = true;
@@ -317,6 +385,11 @@ pub(crate) fn query_protection(socket_path: &Path) -> Result<ProtectionResponse,
                 response.next_before_sequence = page.next_before_sequence;
                 page.recent.append(&mut response.recent);
                 response.recent = page.recent;
+            }
+            match exchange(socket_path, Request::ProtectionWithFileWrites)? {
+                Response::FileWriteStatus(status) => response.file_write = Some(status),
+                Response::Error(error) if error.code == "invalid_request" => {}
+                _ => return Err("invalid file-write status response".into()),
             }
             Ok(response)
         }
@@ -417,8 +490,9 @@ pub(crate) fn test_alert(
         Response::Status(_)
         | Response::IdentityContext(_)
         | Response::EventHistory(_)
+        | Response::DigestHunt(_)
         | Response::WorkloadAudit(_)
-        | Response::Protection(_)
+        | Response::FileWriteStatus(_) | Response::Protection(_)
         | Response::NetworkIsolation(_)
         | Response::ProcessResponse(_)
         | Response::RecentAlerts(_)
@@ -661,11 +735,12 @@ pub(crate) fn query_process_tree(
         }
         Response::ProcessTree(response) => Ok(response),
         Response::Status(_)
-        | Response::Protection(_)
+        | Response::FileWriteStatus(_) | Response::Protection(_)
         | Response::NetworkIsolation(_)
         | Response::ProcessResponse(_)
         | Response::IdentityContext(_)
         | Response::EventHistory(_)
+        | Response::DigestHunt(_)
         | Response::WorkloadAudit(_) => {
             Err("agent returned a status response to a process-tree request".to_owned())
         }
@@ -857,10 +932,7 @@ fn baseline_maintenance_exchange(
     }
 }
 
-pub(crate) fn stream_events(
-    socket_path: &Path,
-    mut handle: impl FnMut(EventStreamItem) -> Result<(), String>,
-) -> Result<(), String> {
+fn start_stream(socket_path: &Path) -> Result<BufReader<UnixStream>, String> {
     let mut stream = connect(socket_path)?;
     send_request(&mut stream, Request::Events)?;
     let mut reader = BufReader::new(stream);
@@ -880,7 +952,91 @@ pub(crate) fn stream_events(
         Some(_) => return Err("agent did not acknowledge the event stream".to_owned()),
         None => return Err("agent closed the connection before starting the stream".to_owned()),
     }
+    Ok(reader)
+}
 
+pub(crate) struct ProcessCheck {
+    pub pid: u32,
+    pub event_id: String,
+    pub observed_unix_ms: u64,
+}
+
+/// Subscribe first. Keep the child unreaped until the event matches so its
+/// PID cannot be recycled. Never print or persist other subscribers' data.
+pub(crate) fn verify_process(socket: &Path) -> Result<ProcessCheck, String> {
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map_err(|_| "cannot establish the local boot identity")?;
+    let mut reader = start_stream(socket)?;
+    let mut child = Command::new("/proc/self/exe")
+        .arg("version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("could not launch the version check: {error}"))?;
+    let pid = child.id();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let observed = (|| -> Result<Option<ProcessCheck>, String> {
+        // Stop after either limit even on a busy host. No event counters
+        // from unrelated processes can satisfy this check.
+        for _ in 0..4096 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            reader.get_ref().set_read_timeout(Some(remaining))
+                .map_err(|_| "could not set process observation timeout")?;
+            match read_response(&mut reader) {
+                Ok(Some(Response::Event(event))) if event.protocol_version == PROTOCOL_VERSION => {
+                    if let Event::ProcessExec(exec) = &event.event {
+                        if exec.process.pid == pid
+                            && exec.parent.as_ref().is_some_and(|parent| parent.pid == std::process::id())
+                            && exec.host.boot_session_id == boot.trim()
+                            && event.event.validate().is_ok()
+                        {
+                            return Ok(Some(ProcessCheck {
+                                pid,
+                                event_id: exec.event_id.clone(),
+                                observed_unix_ms: exec.timestamp.observed_unix_ns / 1_000_000,
+                            }));
+                        }
+                    }
+                }
+                Ok(Some(Response::SignalContext(context))) if context.protocol_version == PROTOCOL_VERSION => {}
+                Err(_) if Instant::now() >= deadline => break,
+                _ => return Err("process check interrupted by an event stream gap or error".into()),
+            }
+        }
+        Ok(None)
+    })();
+    drop(reader);
+    // Keep the PID reserved until observation finishes. Never let a suspended
+    // version check wait indefinitely or escape into the background.
+    let child_ok = loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            break status.success();
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    match observed? {
+        Some(matched) if child_ok => Ok(matched),
+        _ => Err("the agent did not confirm this version check within the observation limits".into()),
+    }
+}
+
+pub(crate) fn stream_events(
+    socket_path: &Path,
+    mut handle: impl FnMut(EventStreamItem) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut reader = start_stream(socket_path)?;
     reader
         .get_mut()
         .set_read_timeout(None)
@@ -953,9 +1109,10 @@ pub(crate) fn stream_events(
                 Response::EventStreamStarted(_)
                 | Response::IdentityContext(_)
                 | Response::EventHistory(_)
+                | Response::DigestHunt(_)
                 | Response::WorkloadAudit(_)
                 | Response::Status(_)
-                | Response::Protection(_)
+                | Response::FileWriteStatus(_) | Response::Protection(_)
                 | Response::NetworkIsolation(_)
                 | Response::ProcessResponse(_)
                 | Response::TestAlert(_)

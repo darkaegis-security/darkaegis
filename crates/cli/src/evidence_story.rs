@@ -28,6 +28,7 @@ fn kind_label(kind: Kind) -> &'static str {
         Kind::DiagnosticTest => "Administrator requested a diagnostic alert",
         Kind::DownloaderProcessExecuted => "Downloader-labeled process executed",
         Kind::OutboundConnection => "Outbound connection recorded",
+        Kind::FileWritePermission => "File write permission checked",
         Kind::FileWritten => "Process wrote a regular file",
         Kind::FileExecuted => "The matched file path was executed",
         Kind::ExecutableMemoryOperation => "Executable-memory operation recorded",

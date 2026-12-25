@@ -11,6 +11,9 @@ local-alert-fault-evidence = ["local-alert-sqlite", "darkaegis-storage/sqlite-fa
 default = ["local-alert-sqlite"]
 
 [dependencies]
+aya.workspace = true
+rusqlite.workspace = true
+libc.workspace = true
 nix = { version = "0.30.1", default-features = false, features = ["fs", "user"] }
 darkaegis-behavior = { path = "../behavior" }
 darkaegis-common = { path = "../common" }
@@ -25,7 +28,7 @@ darkaegis-telemetry = { path = "../telemetry", features = ["interpreter-evidence
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-rustix = { workspace = true, features = ["process", "event", "fs"] }
+rustix = { workspace = true, features = ["process", "event", "fs", "net"] }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

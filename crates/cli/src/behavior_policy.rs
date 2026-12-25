@@ -250,3 +250,23 @@ pub(crate) fn run(arguments: Vec<OsString>) -> Result<(), String> {
     }
     Ok(())
 }
+
+pub(crate) fn file_write_heading(s: &darkaegis_protocol::FileWriteStatus) -> String {
+    let readiness = match (&s.mode[..], s.active, s.unavailable.as_deref()) {
+        ("off", _, _) => "Off", (_, _, Some(reason)) => reason,
+        (_, true, _) => "active", _ => "waiting for attachment",
+    };
+    format!("File-write protection · {} · {}", s.mode, readiness)
+}
+pub(crate) fn file_write_lines(s: &darkaegis_protocol::FileWriteStatus) -> Vec<String> {
+    let mut lines = vec![file_write_heading(s)];
+    if s.storage_error { lines.push("File-write evidence may be incomplete. Check journal storage and agent logs.".into()); }
+    if s.lost > 0 { lines.push(format!("Missing kernel receipts · {}", s.lost)); }
+    for d in s.recent.iter().rev() {
+        let outcome = if d.blocked {"File write blocked · EPERM"} else {"Would block file write · Audit permitted"};
+        lines.push(format!("{outcome} · {} · {} · {}",d.observed_unix_ms,d.operation.label(),d.path));
+        lines.push(format!("  {} · {} · PID {} · UID {} · GID {}",d.service_unit,d.executable.as_deref().unwrap_or("executable unavailable"),d.pid,d.uid,d.gid));
+        lines.push(format!("  Policy reason · {}",d.reason));
+    }
+    lines
+}
