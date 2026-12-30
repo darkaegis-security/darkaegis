@@ -37,6 +37,47 @@ struct Job {
     role: IdentitySubjectRole,
     credentials: Vec<EventCredentials>,
 }
+// A burst can exhaust the current second's budget before the login
+// command runs. Publish event credentials immediately. Give a few recent
+// exact executions one more chance next window under the same ceiling.
+#[derive(Default)]
+struct SnapshotBudget {
+    used: u32,
+    pending: VecDeque<Job>,
+    ready: VecDeque<Job>,
+}
+impl SnapshotBudget {
+    fn advance(&mut self) {
+        self.used = 0;
+        self.ready = std::mem::take(&mut self.pending);
+    }
+    fn admit(&mut self, max: u32, correlate: bool, job: &Job) -> bool {
+        if self.used < max {
+            self.used += 1;
+            return true;
+        }
+        let capacity = (max / 2) as usize;
+        if correlate
+            && capacity > 0
+            && job.role == IdentitySubjectRole::Subject
+            && job
+                .credentials
+                .iter()
+                .any(|c| c.role == CredentialRole::Execution)
+        {
+            self.pending.retain(|prior| prior.process != job.process);
+            if self.pending.len() == capacity {
+                self.pending.pop_front();
+            }
+            let mut later = job.clone();
+            // This is a separately timed snapshot. Never replay credentials
+            // or attach an observation if the task exited or PID was reused.
+            later.credentials.clear();
+            self.pending.push_back(later);
+        }
+        false
+    }
+}
 struct Admission {
     at: Instant,
     proof: Option<String>,
@@ -164,6 +205,7 @@ impl Runtime {
     pub(crate) fn start(
         config: &IdentityContextConfig,
         boot: String,
+        correlate_logins: bool,
     ) -> Result<(Self, async_mpsc::Receiver<Event>), String> {
         let health = Arc::new(Mutex::new(IdentityContextStatus {
             configured: config.enabled,
@@ -188,20 +230,36 @@ impl Runtime {
                     if options.account_names { names.lock().unwrap_or_else(std::sync::PoisonError::into_inner).refresh(); }
                     let mut sequence = 0u64;
                     let mut window = Instant::now();
-                    let mut samples = 0u32;
-                    while let Ok(job) = jobs.recv() {
+                    let mut budget = SnapshotBudget::default();
+                    let interval = Duration::from_secs(1);
+                    loop {
+                        if window.elapsed() >= interval {
+                            window = Instant::now();
+                            budget.advance();
+                        }
+                        let job = if let Some(retry) = budget.ready.pop_front() {
+                            retry
+                        } else if budget.pending.is_empty() {
+                            let Ok(job) = jobs.recv() else { break };
+                            if window.elapsed() >= interval {
+                                window = Instant::now();
+                                budget.advance();
+                            }
+                            job
+                        } else {
+                            match jobs.recv_timeout(interval.saturating_sub(window.elapsed())) {
+                                Ok(job) => job,
+                                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        };
                         sequence = match sequence.checked_add(1) {
                             Some(n) => n,
                             None => break,
                         };
-                        if window.elapsed() >= Duration::from_secs(1) {
-                            window = Instant::now();
-                            samples = 0;
-                        }
                         let limited = options.process_snapshots
-                            && samples >= options.max_snapshots_per_second;
+                            && !budget.admit(options.max_snapshots_per_second, correlate_logins, &job);
                         let snapshot = if options.process_snapshots && !limited {
-                            samples += 1;
                             snapshot(job.process)
                         } else {
                             None
@@ -834,4 +892,53 @@ fn snapshot(process: ProcessIdentity) -> Option<ProcessCredentialSnapshot> {
         session_id_readable,
         user_namespace,
     })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn execution() -> Event {
+        let mut v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../events/tests/fixtures/process_exec.v1.json"
+        ))
+        .unwrap();
+        let e = &mut v["event"];
+        e["schema_version"] = 5.into();
+        e["host"]["boot_session_id"] = "boot-identity".into();
+        e["event_id"] = "exec:boot-identity:200:42:42".into();
+        e["timestamp"]["source_monotonic_ns"] = 200.into();
+        e["process"] = serde_json::json!({"pid":42,"start_time_monotonic_ns":"100","generation_domain":"linux_task_birth_monotonic_ns_v1"});
+        e["parent"] = serde_json::Value::Null;
+        e["executable"]["arguments"] = serde_json::Value::Null;
+        e["platform"]["metadata"]["kernel_exec_proof"] = serde_json::json!({"task_start_monotonic_ns":100,"self_exec_id":3,"main_executable_file":{"device_major":8,"device_minor":1,"inode":1000}});
+        let e: Event = serde_json::from_value(v).unwrap();
+        e.validate().unwrap();
+        e
+    }
+    #[test]
+    fn login_burst_retry_is_exact_and_charged_to_the_next_window() {
+        let mut budget = SnapshotBudget::default();
+        let mut job = jobs(&execution()).remove(0);
+        for _ in 0..4 {
+            assert!(budget.admit(4, true, &job));
+        }
+        assert!(!budget.admit(4, false, &job));
+        assert!(budget.pending.is_empty());
+        for pid in [42, 43, 44, 44] {
+            job.process.pid = pid;
+            assert!(!budget.admit(4, true, &job));
+        }
+        budget.advance();
+        assert_eq!(budget.ready.len(), 2);
+        for pid in [43, 44] {
+            let retry = budget.ready.pop_front().unwrap();
+            assert_eq!(retry.process.pid, pid);
+            assert!(retry.credentials.is_empty());
+            assert!(budget.admit(4, true, &retry));
+        }
+        assert!(budget.admit(4, true, &job));
+        assert!(budget.admit(4, true, &job));
+        job.credentials.clear();
+        assert!(!budget.admit(4, true, &job));
+        assert!(budget.pending.is_empty());
+    }
 }

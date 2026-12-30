@@ -13,7 +13,10 @@ use darkaegis_features::ProcessFeatureVector;
 use serde::{Deserialize, Serialize};
 
 /// Local control protocol version.
-pub const PROTOCOL_VERSION: u32 = 120;
+pub const PROTOCOL_VERSION: u32 = 123;
+
+pub mod authentication;
+pub mod quarantine;
 
 pub mod coverage;
 mod indicators;
@@ -87,6 +90,18 @@ fn history_page_limit() -> u16 {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    /// Local authentication outcomes, independent of command telemetry.
+    Authentication {
+        /// None for newest first. Otherwise stream forward from an agent-local sequence.
+        after: Option<u64>,
+        /// A specific boot and kernel audit session, if known.
+        session: Option<authentication::Session>,
+    },
+    /// Owner-only reversible file response.
+    Quarantine {
+        /// Typed, scoped action.
+        request: quarantine::Command,
+    },
     /// Original user/group evidence for one exact retained process; read-only.
     IdentityContext {
         /// Original boot/domain/PID/birth, with no PID-only fallback.
@@ -320,6 +335,10 @@ pub enum Request {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "response", rename_all = "snake_case")]
 pub enum Response {
+    /// Typed session facts only, never log lines or command arguments.
+    Authentication(Box<authentication::Page>),
+    /// Metadata and receipts only, never retained bytes.
+    Quarantine(Box<quarantine::Report>),
     /// Bounded user/group identity observations.
     IdentityContext(IdentityContextResponse),
     /// Network containment health, preview or explicit action outcome.
@@ -530,6 +549,9 @@ pub struct StatusResponse {
     pub uptime_seconds: u64,
     /// File or built-in defaults supplying active configuration.
     pub config_source: String,
+    /// Digest of the file read at startup, before independent live mode overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_file_sha256: Option<String>,
     /// Operator expectations loaded at startup. Omitted when no expectations were set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_sources: Vec<darkaegis_events::MonitoringSource>,

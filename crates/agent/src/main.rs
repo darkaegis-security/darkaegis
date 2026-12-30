@@ -8,6 +8,8 @@ mod alerts;
 mod args;
 mod authorization;
 mod event_history;
+mod authentication;
+mod quarantine;
 mod identity_context;
 mod interpreter_evidence;
 mod logging;

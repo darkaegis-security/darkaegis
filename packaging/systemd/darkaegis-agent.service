@@ -8,6 +8,7 @@ StartLimitBurst=5
 Type=exec
 ExecStart=/usr/bin/darkaegis-agent --config /etc/darkaegis/darkaegis.toml
 Restart=on-failure
+RestartForceExitStatus=SIGHUP
 RestartSec=5
 KillSignal=SIGTERM
 TimeoutStopSec=10

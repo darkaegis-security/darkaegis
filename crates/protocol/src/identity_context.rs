@@ -4,6 +4,9 @@ use super::*;
 #[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct IdentityContextStatus {
+    /// Independently opted-in log and session observation.
+    #[serde(default)]
+    pub authentication: crate::authentication::Status,
     /// Operator opted in to identity observations.
     pub configured: bool,
     /// The optional bounded worker is available.

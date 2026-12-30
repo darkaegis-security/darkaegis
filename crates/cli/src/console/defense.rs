@@ -55,7 +55,7 @@ pub(super) fn summary(app: &App) -> Vec<String> {
             safe(app.protection_error.as_deref().unwrap_or("not reported"))
         ),
     });
-    if let Some(w) = app.protection.as_ref().and_then(|p|p.file_write.as_ref()) {
+    if let Some(w) = app.protection.as_ref().and_then(|p| p.file_write.as_ref()) {
         rows.push(crate::behavior_policy::file_write_heading(w));
     }
     if let Some(w) = &app.workload {
@@ -112,8 +112,34 @@ pub(super) fn summary(app: &App) -> Vec<String> {
 }
 pub(super) fn lines(app: &App) -> Vec<String> {
     let mut rows = summary(app);
-    if let Some(w) = app.protection.as_ref().and_then(|p|p.file_write.as_ref()) {
-        rows.extend(crate::behavior_policy::file_write_lines(w).into_iter().skip(1).map(|s|safe(&s)));
+    rows.insert(
+        0,
+        "f  File quarantine · inspect, hold, verify, restore and review recovery".into(),
+    );
+    if let Some(p) = &app.protection {
+        rows.push(
+            "Execution checks configured digests on selected mounts only. Audit records matches."
+                .into(),
+        );
+        if p.mount_paths.is_empty() {
+            rows.push("No execution mounts reported.".into());
+        }
+        for mount in &p.mount_paths {
+            rows.push(format!("Execution mount · {}", safe(mount)));
+        }
+        rows.push("Unsupported coverage cannot promise prevention. A score alone does not block execution.".into());
+        rows.push(
+            "Behavior response acts after activity. Quarantine leaves running processes alone."
+                .into(),
+        );
+    }
+    if let Some(w) = app.protection.as_ref().and_then(|p| p.file_write.as_ref()) {
+        rows.extend(
+            crate::behavior_policy::file_write_lines(w)
+                .into_iter()
+                .skip(1)
+                .map(|s| safe(&s)),
+        );
     }
 
     rows.extend([

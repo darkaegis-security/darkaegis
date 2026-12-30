@@ -4,15 +4,18 @@
 
 `dactl` is the agent's command-line tool and terminal console. Use it to read the evidence behind a finding, trace process ancestry, or review execution prevention decisions. The Defense view distinguishes files that **would have been blocked** in audit mode from executions the agent **actually blocked** in enforce mode.
 
-[Build and install](#build-and-install-on-debian-or-ubuntu) · [Inspect a test alert](#inspect-a-test-alert) · [Enable process collection](#enable-local-process-collection) · [Usage and licensing](#usage-and-licensing)
+[Debian / Ubuntu](#build-and-install-on-debian-or-ubuntu) · [Fedora / RHEL](guides/fedora-rhel.md) · [Inspect a test alert](#inspect-a-test-alert) · [Enable process collection](#enable-local-process-collection) · [Usage and licensing](#usage-and-licensing)
 
 ## Operator guides
 
 - [Administer darkaegis-agent](guides/darkaegis-agent.md) — choose what the host collects, keep evidence across restarts, and verify which protections are active.
 - [Investigate with dactl](guides/dactl.md) — follow a finding from the alert queue to the process, its ancestry, related activity, and any recorded response.
 - [Hunt for a file by SHA-256](guides/digest-hunting.md) — look up measured executions and blocked attempts, check coverage, and save a local watch.
+- [Review SSH and sudo history](guides/authentication.md) — enable local login evidence and understand when a process can be linked to a session.
+- [Preserve a finding](guides/portable-evidence.md) — preview, encrypt and verify a portable evidence package.
+- [Quarantine and restore a file](guides/file-quarantine.md) — inspect a specific file, authorize a hold and verify recovery.
 
-The Debian package installs the guides under `/usr/share/doc/darkaegis-agent/guides/` for offline use, including [how to bookmark a finding and resume a local investigation](guides/local-follow-up.md).
+Both package builders install the guides under `/usr/share/doc/darkaegis-agent/guides/` for offline use, including [how to bookmark a finding and resume a local investigation](guides/local-follow-up.md).
 
 ## What an investigation looks like
 
@@ -24,6 +27,15 @@ A legitimate installer and an unexpected shell can both run a file from `/tmp`. 
 - **Organizational evaluation.** An organization may evaluate the software for less than 32 consecutive calendar days under the [evaluation license](LICENSE.md).
 - **Business production use requires a paid DarkAegis endpoint license.** This applies when you use either tool to protect systems for your business, employer, or client, including on a personally owned device.
 - **Web dashboard.** The free personal edition includes only `darkaegis-agent` and `dactl`. The web dashboard requires a separate paid business or enterprise subscription.
+
+## Choose an installation
+
+| System | Install both tools |
+| --- | --- |
+| Debian or Ubuntu, amd64 | [Build a native DEB](#build-and-install-on-debian-or-ubuntu) or use the older RC4 prerelease. |
+| Fedora or Red Hat Enterprise Linux, x86_64 | [Build a native RPM and install it with DNF](guides/fedora-rhel.md). Native qualification is pending. |
+
+**Use the same build for the agent and CLI.** The source on `main` uses local protocol **123**. The RC4 download uses protocol 120 and predates encrypted evidence packages, file quarantine, SSH and sudo history, and `dactl config diff`. Build from source for these features.
 
 ## Build and install on Debian or Ubuntu
 
@@ -57,7 +69,7 @@ LLVM_PREFIX=/usr/lib/llvm-21 PATH="/usr/lib/llvm-21/bin:$PATH" cargo install bpf
 ### Install and start the agent
 
 ```sh
-sudo apt install ./target/packages/darkaegis-agent_0.0.1~eval3~rc4_amd64.deb
+sudo apt install ./target/packages/darkaegis-agent_0.0.1~eval3~rc5~dev1_amd64.deb
 sudo dactl config check --config /etc/darkaegis/darkaegis.toml
 ```
 
@@ -137,7 +149,7 @@ sudo dactl alerts history --json
 
 ## Uninstall
 
-Stop the service and remove the package to uninstall both tools. Local evidence under `/var/lib/darkaegis` is preserved for the administrator.
+For the RPM, follow the [Fedora and RHEL removal instructions](guides/fedora-rhel.md#troubleshooting-and-removal). On Debian and Ubuntu, stop the service and remove the package to uninstall both tools. Local evidence under `/var/lib/darkaegis` is preserved for the administrator.
 
 ```sh
 sudo systemctl disable --now darkaegis-agent

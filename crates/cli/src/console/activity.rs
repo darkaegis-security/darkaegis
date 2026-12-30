@@ -54,6 +54,12 @@ fn render(snapshot: &ActivitySnapshot) -> Vec<String> {
             .collect(),
         Err(reason) => vec![format!("User/group context unavailable: {}", safe(reason))],
     };
+    let identities = snapshot
+        .authentication
+        .iter()
+        .cloned()
+        .chain(identities)
+        .collect::<Vec<String>>();
     let Some(p) = &snapshot.node else {
         let mut lines = vec![
             "PROCESS ACTIVITY · RETAINED EVIDENCE".into(),

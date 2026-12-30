@@ -24,6 +24,53 @@ use darkaegis_protocol::{
 
 const IPC_TIMEOUT: Duration = Duration::from_secs(2);
 
+pub(crate) fn authentication(
+    socket: &Path,
+    session: Option<darkaegis_protocol::authentication::Session>,
+) -> Result<darkaegis_protocol::authentication::Page, String> {
+    let mut stream = connect(socket)?;
+    send_request(
+        &mut stream,
+        Request::Authentication {
+            after: None,
+            session: session.clone(),
+        },
+    )?;
+    match read_response(&mut BufReader::new(stream))?
+        .ok_or("authentication response unavailable")?
+    {
+        Response::Authentication(r) if r.valid(session.as_ref()) => Ok(*r),
+        Response::Error(error) => Err(error.message),
+        _ => Err("Invalid authentication response. Check paired agent and dactl versions.".into()),
+    }
+}
+
+pub(crate) fn quarantine(
+    socket_path: &Path,
+    operation: darkaegis_protocol::quarantine::Action,
+) -> Result<darkaegis_protocol::quarantine::Report, String> {
+    let mut stream = connect(socket_path)?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .map_err(|e| e.to_string())?;
+    send_request(
+        &mut stream,
+        Request::Quarantine {
+            request: darkaegis_protocol::quarantine::Command { operation },
+        },
+    )?;
+    match read_response(&mut BufReader::new(stream))?
+        .ok_or("agent closed connection, verify the catalog")?
+    {
+        Response::Quarantine(response) if response.protocol_version == PROTOCOL_VERSION => {
+            Ok(*response)
+        }
+        Response::Quarantine(response) => Err(protocol_mismatch(response.protocol_version)),
+        Response::Error(error) => Err(format!("{}: {}", error.code, error.message)),
+        _ => Err("unexpected quarantine response".into()),
+    }
+}
+
 pub(crate) fn network_isolation(
     socket_path: &Path,
     request: Request,
@@ -197,7 +244,10 @@ pub(crate) fn query_status(socket_path: &Path) -> Result<StatusResponse, String>
     match exchange(socket_path, Request::Status)? {
         Response::Status(status) if status.protocol_version == PROTOCOL_VERSION => Ok(*status),
         Response::Status(status) => Err(protocol_mismatch(status.protocol_version)),
-        Response::FileWriteStatus(_) | Response::Protection(_)
+        Response::FileWriteStatus(_)
+        | Response::Protection(_)
+        | Response::Authentication(_)
+        | Response::Quarantine(_)
         | Response::NetworkIsolation(_)
         | Response::ProcessResponse(_)
         | Response::IdentityContext(_)
@@ -302,23 +352,34 @@ pub(crate) fn set_behavior_profile_mode(
 }
 
 /// Used as an explicit service startup prerequisite on hosts requiring file protection.
-pub(crate) fn require_file_write(socket: &Path, unit: &str, path: &Path) -> Result<(),String> {
-    let deadline=std::time::Instant::now()+Duration::from_secs(10);
+pub(crate) fn require_file_write(socket: &Path, unit: &str, path: &Path) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         match exchange(socket, Request::ProtectionWithFileWrites) {
             Ok(Response::FileWriteStatus(s)) => {
-                if s.mode!="enforce" || s.service_unit.as_deref()!=Some(unit)
-                    || s.protected_path.as_deref().map(Path::new)!=Some(path) {
-                    return Err("active Enforce policy for the requested service and file is required".into());
+                if s.mode != "enforce"
+                    || s.service_unit.as_deref() != Some(unit)
+                    || s.protected_path.as_deref().map(Path::new) != Some(path)
+                {
+                    return Err(
+                        "active Enforce policy for the requested service and file is required"
+                            .into(),
+                    );
                 }
-                if let Some(reason)=s.unavailable {return Err(reason);}
-                if s.active {return Ok(());}
+                if let Some(reason) = s.unavailable {
+                    return Err(reason);
+                }
+                if s.active {
+                    return Ok(());
+                }
             }
             Ok(_) => return Err("agent does not report file-write readiness".into()),
-            Err(reason) if std::time::Instant::now()>=deadline => return Err(reason),
+            Err(reason) if std::time::Instant::now() >= deadline => return Err(reason),
             Err(_) => {}
         }
-        if std::time::Instant::now()>=deadline {return Err("file-write policy attachment timed out".into());}
+        if std::time::Instant::now() >= deadline {
+            return Err("file-write policy attachment timed out".into());
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -492,7 +553,10 @@ pub(crate) fn test_alert(
         | Response::EventHistory(_)
         | Response::DigestHunt(_)
         | Response::WorkloadAudit(_)
-        | Response::FileWriteStatus(_) | Response::Protection(_)
+        | Response::FileWriteStatus(_)
+        | Response::Protection(_)
+        | Response::Authentication(_)
+        | Response::Quarantine(_)
         | Response::NetworkIsolation(_)
         | Response::ProcessResponse(_)
         | Response::RecentAlerts(_)
@@ -735,7 +799,10 @@ pub(crate) fn query_process_tree(
         }
         Response::ProcessTree(response) => Ok(response),
         Response::Status(_)
-        | Response::FileWriteStatus(_) | Response::Protection(_)
+        | Response::FileWriteStatus(_)
+        | Response::Protection(_)
+        | Response::Authentication(_)
+        | Response::Quarantine(_)
         | Response::NetworkIsolation(_)
         | Response::ProcessResponse(_)
         | Response::IdentityContext(_)
@@ -987,13 +1054,18 @@ pub(crate) fn verify_process(socket: &Path) -> Result<ProcessCheck, String> {
             if remaining.is_zero() {
                 break;
             }
-            reader.get_ref().set_read_timeout(Some(remaining))
+            reader
+                .get_ref()
+                .set_read_timeout(Some(remaining))
                 .map_err(|_| "could not set process observation timeout")?;
             match read_response(&mut reader) {
                 Ok(Some(Response::Event(event))) if event.protocol_version == PROTOCOL_VERSION => {
                     if let Event::ProcessExec(exec) = &event.event {
                         if exec.process.pid == pid
-                            && exec.parent.as_ref().is_some_and(|parent| parent.pid == std::process::id())
+                            && exec
+                                .parent
+                                .as_ref()
+                                .is_some_and(|parent| parent.pid == std::process::id())
                             && exec.host.boot_session_id == boot.trim()
                             && event.event.validate().is_ok()
                         {
@@ -1005,7 +1077,8 @@ pub(crate) fn verify_process(socket: &Path) -> Result<ProcessCheck, String> {
                         }
                     }
                 }
-                Ok(Some(Response::SignalContext(context))) if context.protocol_version == PROTOCOL_VERSION => {}
+                Ok(Some(Response::SignalContext(context)))
+                    if context.protocol_version == PROTOCOL_VERSION => {}
                 Err(_) if Instant::now() >= deadline => break,
                 _ => return Err("process check interrupted by an event stream gap or error".into()),
             }
@@ -1028,7 +1101,9 @@ pub(crate) fn verify_process(socket: &Path) -> Result<ProcessCheck, String> {
     };
     match observed? {
         Some(matched) if child_ok => Ok(matched),
-        _ => Err("the agent did not confirm this version check within the observation limits".into()),
+        _ => {
+            Err("the agent did not confirm this version check within the observation limits".into())
+        }
     }
 }
 
@@ -1112,7 +1187,10 @@ pub(crate) fn stream_events(
                 | Response::DigestHunt(_)
                 | Response::WorkloadAudit(_)
                 | Response::Status(_)
-                | Response::FileWriteStatus(_) | Response::Protection(_)
+                | Response::FileWriteStatus(_)
+                | Response::Protection(_)
+                | Response::Authentication(_)
+                | Response::Quarantine(_)
                 | Response::NetworkIsolation(_)
                 | Response::ProcessResponse(_)
                 | Response::TestAlert(_)

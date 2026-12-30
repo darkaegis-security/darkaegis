@@ -1,6 +1,12 @@
 # Investigate with dactl
 
-`dactl` gives you two ways to inspect the local DarkAegis agent. Use the terminal console to move between a finding and its evidence. Use individual commands when you need an exact alert ID, JSON output or a repeatable check. Both use the same agent on the host. [Install the tools](../README.md#build-and-install-on-debian-or-ubuntu) · [Configure the agent](darkaegis-agent.md)
+`dactl` gives you two ways to inspect the local DarkAegis agent. Use the terminal console to move between a finding and its evidence. Use individual commands when you need an exact alert ID, JSON output or a repeatable check. Both use the same agent on the host. [Install the tools](../README.md#choose-an-installation) · [Configure the agent](darkaegis-agent.md)
+
+## Investigation shortcuts
+
+- **w** on a process or alert shows related [login evidence](authentication.md) when available.
+- **Shift+E** on an open finding previews an [encrypted evidence package](portable-evidence.md).
+- **5**, then **f**, opens the [local quarantine catalog](file-quarantine.md).
 
 ## First session
 

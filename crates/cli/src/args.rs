@@ -19,7 +19,11 @@ use darkaegis_protocol::{
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum Command {
-    Coverage { socket_path: PathBuf, json: bool, verify_process: bool },
+    Coverage {
+        socket_path: PathBuf,
+        json: bool,
+        verify_process: bool,
+    },
     Maintenance {
         arguments: Vec<OsString>,
     },
@@ -30,6 +34,12 @@ pub(crate) enum Command {
         arguments: Vec<OsString>,
     },
     /// Explicit leased network containment and recovery.
+    Quarantine {
+        arguments: Vec<OsString>,
+    },
+    Authentication {
+        arguments: Vec<OsString>,
+    },
     Isolation {
         arguments: Vec<OsString>,
     },
@@ -53,9 +63,18 @@ pub(crate) enum Command {
         socket_path: PathBuf,
         json: bool,
     },
-    RequireFileWrite { unit:String, path:PathBuf, socket_path:PathBuf },
+    RequireFileWrite {
+        unit: String,
+        path: PathBuf,
+        socket_path: PathBuf,
+    },
     Protection {
         socket_path: PathBuf,
+        json: bool,
+    },
+    ConfigDiff {
+        current: PathBuf,
+        candidate: PathBuf,
         json: bool,
     },
     ConfigCheck {
@@ -95,7 +114,12 @@ pub(crate) enum Command {
         watch: bool,
         arguments: Vec<OsString>,
     },
-    FollowUp { arguments: Vec<OsString> },
+    FollowUp {
+        arguments: Vec<OsString>,
+    },
+    Evidence {
+        arguments: Vec<OsString>,
+    },
     AlertsShow {
         socket_path: PathBuf,
         alert_id: String,
@@ -168,6 +192,12 @@ impl Args {
             "behavior" => Ok(Command::Behavior {
                 arguments: arguments.collect(),
             }),
+            "authentication" => Ok(Command::Authentication {
+                arguments: arguments.collect(),
+            }),
+            "quarantine" => Ok(Command::Quarantine {
+                arguments: arguments.collect(),
+            }),
             "isolation" => Ok(Command::Isolation {
                 arguments: arguments.collect(),
             }),
@@ -175,7 +205,12 @@ impl Args {
                 watch: command == "watch",
                 arguments: arguments.collect(),
             }),
-            "follow-up" => Ok(Command::FollowUp { arguments: arguments.collect() }),
+            "evidence" => Ok(Command::Evidence {
+                arguments: arguments.collect(),
+            }),
+            "follow-up" => Ok(Command::FollowUp {
+                arguments: arguments.collect(),
+            }),
             "response" => Ok(Command::Response {
                 arguments: arguments.collect(),
             }),
@@ -223,9 +258,10 @@ impl Args {
             "Package reference: dactl maintenance verify --plan FILE --output REPORT.md [--scratch-directory PRIVATE_DIRECTORY] [--json]. Offline subsequent-file evidence; no benign verdict or transaction authorization.\n",
             "Runtime review: dactl runtime review [--runtime shell|python] [--config PATH] [--output FILE] [--json]\nReapproval: dactl runtime approve --review FILE --expected-sha256 HASH --reason TEXT --confirm [--config PATH] [--restart] [--json]\nRecovery: dactl runtime recover --config PATH --confirm [--json]. Observed hashes do not authenticate packages.\n",
             "Behavior policy: dactl behavior [status|history] [--profile ID] [--socket PATH] [--json]\nMode: dactl behavior mode off|audit|enforce [--profile ID] [--confirm] [--socket PATH] [--json]\n",
-            "Workload profiles: omit --profile or use default for the legacy policy. Console Health -> b uses [ and ] to select a profile.\nNetwork containment: dactl isolation status|inspect|history|isolate|release [--socket PATH] [--json] [--seconds N] [--reason TEXT --confirm]. Isolation uses a finite lease.\n",
+            "Workload profiles: omit --profile or use default for the legacy policy. Console Health -> b uses [ and ] to select a profile.\nPreview local configuration: dactl config diff CURRENT.toml CANDIDATE.toml [--json]\nLogin outcomes: dactl authentication [--json] [--socket PATH]\nFile quarantine: dactl quarantine list|inspect|hold|check|restore|sign-off (use --help for details)\nNetwork containment: dactl isolation status|inspect|history|isolate|release [--socket PATH] [--json] [--seconds N] [--reason TEXT --confirm]. Isolation uses a finite lease.\n",
             "Digest hunt: dactl hunt sha256 DIGEST [--hours N] [--uid UID] [--kind KIND] [--json]\n",
             "Advisory watches: dactl watch add|list|matches|remove [DIGEST] (dactl watch --help)\n",
+            "Portable evidence · dactl evidence preview|export ALERT_ID | list | remove ID | verify|show FILE --key KEY_FILE (see dactl evidence --help)\n",
             "Local follow-up: dactl follow-up list | save ALERT_ID [--note-stdin] | show|receipts|remove ALERT_ID | link|unlink ALERT_ID process|network REQUEST_ID [--socket PATH] [--json]\n",
             "Process response: dactl response inspect|terminate|kill|history --pid PID --start-monotonic-ns NS --boot-session-id UUID [--generation-domain DOMAIN] [--socket PATH] [--json]\nTerminate (SIGTERM) and kill (SIGKILL) require --reason TEXT --confirm. Kill also needs separate host consent and exact execution identity. History accepts an omitted target.\n",
             "Usage:\n  dactl version [--json]\n  dactl status [--socket PATH] [--json]\n  dactl coverage [--socket PATH] [--json] [--verify-process]\n  dactl workload [--profile ID] [--socket PATH] [--json]\n  dactl protection [--socket PATH] [--json]\n  dactl protection require-file-write UNIT /absolute/file [--socket PATH]\n  dactl config check [--config PATH] [--json]\n  dactl alerts test [--severity LEVEL] [--socket PATH] [--json]\n  dactl alerts recent [--limit N] [--socket PATH] [--json]\n  dactl alerts list [--before ALERT_ID] [--limit N] [--severity LEVEL] [--rule RULE_ID] [--pid PID --start-monotonic-ns NS --boot-session-id BOOT [--generation-domain DOMAIN]] [--socket PATH] [--json]\n  dactl alerts history [--before ALERT_ID] [--limit N] [--severity LEVEL] [--rule RULE_ID] [--source-event-id EVENT_ID] [--pid PID --start-monotonic-ns NS --boot-session-id BOOT [--generation-domain DOMAIN]] [--socket PATH] [--json]\n  dactl alerts show ALERT_ID [--socket PATH] [--json]\n  dactl events [--socket PATH] [--json]\n  dactl tree [PID] [--offset N] [--limit N] [--socket PATH] [--json]\n  dactl features PID [--socket PATH] [--json]\n  dactl baseline inspect DIMENSION [--offset N] [--limit N] [--socket PATH] [--json]\n  dactl baseline reset --confirm [--socket PATH] [--json]\n  dactl baseline maintenance start --duration SECONDS --path PATH [--path PATH ...] [--socket PATH] [--json]\n  dactl baseline maintenance stop [--socket PATH] [--json]\n\nAlert test with --severity emits a labeled diagnostic, not a detection. Alert list/recent/history limits are 1 through 4; severities: informational, low, medium, high, critical. Process filtering requires PID, birth and boot. Omitted generation domain means legacy; use linux_task_birth_monotonic_ns_v1 for exact kernel birth. Full show detail is process-lifetime unless a separately opt-in local store retains it; protected history checkpoints summaries only. Stored history requires the separately opt-in local full-alert store; pages are live, not snapshots.\nTree pagination is activated by --offset or --limit; page limits are 1 through 16.\nBaseline dimensions: process, executable-path, parent-child, user-process, process-destination, destination-ip, destination-port, process-file-path",
@@ -286,7 +322,11 @@ fn parse_coverage(mut arguments: impl Iterator<Item = OsString>) -> Result<Comma
     let Command::Status { socket_path, json } = parse_status(options.into_iter())? else {
         return Err("invalid coverage options".to_owned());
     };
-    Ok(Command::Coverage { socket_path, json, verify_process })
+    Ok(Command::Coverage {
+        socket_path,
+        json,
+        verify_process,
+    })
 }
 
 fn parse_status(mut arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
@@ -317,15 +357,31 @@ fn parse_status(mut arguments: impl Iterator<Item = OsString>) -> Result<Command
 }
 
 fn parse_protection(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
-    let mut arguments=arguments.peekable();
-    if arguments.peek().and_then(|v|v.to_str())==Some("require-file-write") {
+    let mut arguments = arguments.peekable();
+    if arguments.peek().and_then(|v| v.to_str()) == Some("require-file-write") {
         arguments.next();
-        let usage="usage: dactl protection require-file-write UNIT /absolute/file [--socket PATH]";
-        let unit=arguments.next().and_then(|v|v.into_string().ok()).ok_or(usage)?;
-        let path=PathBuf::from(arguments.next().ok_or(usage)?);
-        let Command::Status {socket_path,json:false}=parse_status(arguments)? else {return Err(usage.into());};
-        if !unit.ends_with(".service") || !path.is_absolute() {return Err(usage.into());}
-        return Ok(Command::RequireFileWrite {unit,path,socket_path});
+        let usage =
+            "usage: dactl protection require-file-write UNIT /absolute/file [--socket PATH]";
+        let unit = arguments
+            .next()
+            .and_then(|v| v.into_string().ok())
+            .ok_or(usage)?;
+        let path = PathBuf::from(arguments.next().ok_or(usage)?);
+        let Command::Status {
+            socket_path,
+            json: false,
+        } = parse_status(arguments)?
+        else {
+            return Err(usage.into());
+        };
+        if !unit.ends_with(".service") || !path.is_absolute() {
+            return Err(usage.into());
+        }
+        return Ok(Command::RequireFileWrite {
+            unit,
+            path,
+            socket_path,
+        });
     }
     match parse_status(arguments)
         .map_err(|error| error.replace("unknown status option", "unknown protection option"))?
@@ -339,8 +395,23 @@ fn parse_config(mut arguments: impl Iterator<Item = OsString>) -> Result<Command
     let subcommand = arguments
         .next()
         .ok_or_else(|| "config requires the 'check' subcommand".to_owned())?;
+    if subcommand.to_str() == Some("diff") {
+        let usage = "dactl config diff CURRENT.toml CANDIDATE.toml [--json]";
+        let current = PathBuf::from(arguments.next().ok_or(usage)?);
+        let candidate = PathBuf::from(arguments.next().ok_or(usage)?);
+        let json = match arguments.next() {
+            None => false,
+            Some(flag) if flag == "--json" && arguments.next().is_none() => true,
+            _ => return Err(usage.into()),
+        };
+        return Ok(Command::ConfigDiff {
+            current,
+            candidate,
+            json,
+        });
+    }
     if subcommand.to_str() != Some("check") {
-        return Err("config only supports the 'check' subcommand".to_owned());
+        return Err("config supports check or diff".to_owned());
     }
 
     let mut config_path = None;

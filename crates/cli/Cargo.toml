@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+darkaegis-evidence = { path = "../evidence" }
 darkaegis-behavior = { path = "../behavior" }
 darkaegis-common = { path = "../common" }
 darkaegis-events = { path = "../events" }

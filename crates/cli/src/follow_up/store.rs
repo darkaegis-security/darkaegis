@@ -50,7 +50,7 @@ impl Store {
         })
     }
 
-    fn directory(&self, create: bool) -> Result<Option<File>, String> {
+    pub(crate) fn directory(&self, create: bool) -> Result<Option<File>, String> {
         let uid = rustix::process::geteuid().as_raw();
         let parent =
             File::from(fs::open(&self.parent, DIRECTORY, Mode::empty()).map_err(|_| PRIVATE)?);
@@ -81,7 +81,7 @@ impl Store {
         Ok(Some(directory))
     }
 
-    fn read_bytes(&self, dir: &File) -> Result<Option<Vec<u8>>, String> {
+    pub(crate) fn read_bytes(&self, dir: &File) -> Result<Option<Vec<u8>>, String> {
         let file = match fs::openat(
             dir,
             self.name.as_str(),
@@ -131,6 +131,17 @@ impl Store {
         data.bookmarks
             .sort_by_key(|b| std::cmp::Reverse(b.updated_ms));
         Ok(data.bookmarks)
+    }
+
+    pub(crate) fn evidence_log() -> Result<(Self, PathBuf), String> {
+        let mut store = Self::local(Path::new("/"))?;
+        store.name = "evidence-log.json".into();
+        let path = store.parent.join(if rustix::process::geteuid().is_root() {
+            "darkaegis-dactl"
+        } else {
+            ".dactl"
+        });
+        Ok((store, path))
     }
 
     pub fn list(&self) -> Result<Vec<Bookmark>, String> {
@@ -209,7 +220,7 @@ impl Store {
         store.write_bytes(&dir, &data)
     }
 
-    fn write_bytes(&self, dir: &File, bytes: &[u8]) -> Result<(), String> {
+    pub(crate) fn write_bytes(&self, dir: &File, bytes: &[u8]) -> Result<(), String> {
         if bytes.len() as u64 > MAX_BYTES {
             return Err("Local storage limit reached.".into());
         }

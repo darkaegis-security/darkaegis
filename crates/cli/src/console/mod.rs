@@ -2,11 +2,13 @@
 
 mod activity;
 mod defense;
+mod evidence;
 mod file_activity;
 mod follow_up;
 mod indicators;
 mod model;
 mod overview;
+mod quarantine;
 mod render;
 mod terminal;
 
@@ -101,6 +103,7 @@ pub(crate) fn run(socket: &Path) -> Result<(), String> {
         initial_area.width,
         initial_area.height,
     )?));
+    let mut files = quarantine::Panel::default();
     let mut busy = false;
     let mut next_refresh = Some(Instant::now());
     let mut earliest_query = Instant::now();
@@ -115,6 +118,9 @@ pub(crate) fn run(socket: &Path) -> Result<(), String> {
     while !guard.stop.load(Ordering::Acquire) {
         if !terminal::connected()? {
             break;
+        }
+        if files.poll() {
+            dirty = true;
         }
         if let Ok(reply) = isolation_replies.try_recv() {
             match reply {
@@ -178,6 +184,10 @@ pub(crate) fn run(socket: &Path) -> Result<(), String> {
             let mut scroll_limit = None;
             screen
                 .draw(|frame| {
+                    if files.open {
+                        files.draw(frame);
+                        return;
+                    }
                     scroll_limit = render::draw_with_limit(
                         frame,
                         &app,
@@ -204,6 +214,37 @@ pub(crate) fn run(socket: &Path) -> Result<(), String> {
                 Event::Key(key)
                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                 {
+                    if files.open {
+                        if key
+                            .modifiers
+                            .contains(crossterm::event::KeyModifiers::CONTROL)
+                            && key.code == crossterm::event::KeyCode::Char('c')
+                        {
+                            break;
+                        }
+                        if key.kind == KeyEventKind::Press
+                            || matches!(
+                                key.code,
+                                crossterm::event::KeyCode::Backspace
+                                    | crossterm::event::KeyCode::Up
+                                    | crossterm::event::KeyCode::Down
+                            )
+                        {
+                            files.key(key, &socket);
+                        }
+                        dirty = true;
+                        continue;
+                    }
+                    if app.view == model::View::Defense
+                        && !app.help
+                        && !app.isolation_controls
+                        && !app.behavior_controls
+                        && key.code == crossterm::event::KeyCode::Char('f')
+                    {
+                        files.show(&socket);
+                        dirty = true;
+                        continue;
+                    }
                     let previous = app.revision;
                     if app.key(key) {
                         break;

@@ -37,8 +37,7 @@ const CAUTION: Color = Color::Rgb(255, 191, 77);
 const FAILURE: Color = Color::Rgb(255, 92, 109);
 const CRITICAL_BACKGROUND: Color = Color::Rgb(151, 30, 48);
 
-// Semantic roles, not terminal-specific product policy. The management web UI
-// can use the same roles while choosing its own accessible color values.
+// Keep semantic roles separate from terminal colors.
 #[derive(Clone, Copy)]
 enum Tone {
     Accent,
@@ -766,7 +765,9 @@ fn health_lines(app: &App) -> Vec<String> {
     };
     let identity = &status.process_identity;
     let mut protection = crate::coverage::details(status);
-    protection.extend([String::new(), "PROCESS IDENTITY".to_owned(),
+    protection.extend([
+        String::new(),
+        "PROCESS IDENTITY".to_owned(),
         if identity.exact_enabled {
             format!(
                 "Exact kernel birth | {}",
@@ -831,6 +832,7 @@ fn health_lines(app: &App) -> Vec<String> {
             accounts.retained_observations, accounts.cache_evictions
         ),
     ]);
+    protection.push(crate::authentication::health(&accounts.authentication));
     if let Some(reason) = &accounts.last_error {
         protection.push(format!("Identity context: {}", safe(reason)));
     }
@@ -1530,8 +1532,24 @@ pub(super) fn draw_with_limit(
             app.scroll,
             colors,
         ))
+    } else if let Some(panel) = &app.evidence {
+        Some(text(
+            frame,
+            parts[2],
+            "Portable evidence · local snapshot",
+            panel.lines.clone(),
+            app.scroll,
+            colors,
+        ))
     } else if app.follow_up.visible() {
-        Some(text(frame,parts[2],"Local follow-ups · saved on this machine",app.follow_up.lines(),app.scroll,colors))
+        Some(text(
+            frame,
+            parts[2],
+            "Local follow-ups · saved on this machine",
+            app.follow_up.lines(),
+            app.scroll,
+            colors,
+        ))
     } else if app.help {
         Some(text(
             frame,
@@ -1616,6 +1634,8 @@ pub(super) fn draw_with_limit(
     };
     let secondary = if app.hunt.visible {
         Some("Advisory only · no change to prevention".to_owned())
+    } else if let Some(panel) = &app.evidence {
+        Some(panel.summary())
     } else if app.follow_up.visible() {
         Some("Bookmarks do not extend evidence retention".to_owned())
     } else if app.help {
@@ -1696,7 +1716,9 @@ pub(super) fn draw_with_limit(
                 View::Alerts if app.fault_evidence_id.is_some() => {
                     "Esc detail  ↑↓ scroll  r retry  q quit"
                 }
-                View::Alerts if app.detail_id.is_some() => "Esc back  b bookmark  w activity  ?",
+                View::Alerts if app.detail_id.is_some() => {
+                    "Esc back  E export  b bookmark  w activity"
+                }
                 View::Alerts if app.showing_related_alerts() => {
                     "Esc return  Enter detail  z repeats  w activity  q quit"
                 }
@@ -1791,8 +1813,8 @@ pub(super) fn draw_with_limit(
             View::Alerts if app.ancestry_process.is_some() => "Esc alert   ↑↓ / j k scroll   r recheck exact ancestry   ? help   q quit\nSequential graph reads are not an atomic snapshot or liveness proof.",
             View::Alerts if app.feature_process.is_some() => "Esc alert   f all/known/unavailable   ↑↓ / j k scroll   r retry exact query\nFeature references are not event bodies or an incident verdict.   ? help   q quit",
             View::Alerts if app.fault_evidence_id.is_some() => "Esc alert detail   ↑↓ / j k scroll   r retry exact cited fault\nMinimized opt-in projection, not a full crash record.   ? help   q quit",
-            View::Alerts if app.detail_id.is_some() && app.showing_related_alerts() => "Esc related alerts  b bookmark  [/] sections  0 full  PgDn audit refs  v IDs\ne cited fault  i features  |  source-event bodies unavailable  |  ? help",
-            View::Alerts if app.detail_id.is_some() => "Esc back  b bookmark  [/] 0 full  PgDn audit refs  v IDs  t terminate  T force\nw activity i features a tree g related; fault projection opt-in; ? help  q quit",
+            View::Alerts if app.detail_id.is_some() && app.showing_related_alerts() => "Esc related alerts  E export  b bookmark  [/] sections  0 full  PgDn audit refs  v IDs\ne cited fault  i features  |  source-event bodies unavailable  |  ? help",
+            View::Alerts if app.detail_id.is_some() => "Esc back  E export  b bookmark  [/] 0 full  PgDn audit refs  v IDs  t terminate  T force\nw activity i features a tree g related; fault projection opt-in; ? help  q quit",
             View::Alerts if app.showing_related_alerts() => "Esc return   Enter detail   i features   a ancestry   n/p pages   o page sort\nExact-process alerts only; not a complete activity timeline.   ? help   q quit",
             View::Alerts => "↑↓ select   Enter detail   z expand/group repeats   g related   w activity   n/p pages\no page sort   s severity   / rule   m history   c clear   ? help   q quit",
             View::Processes if app.ancestry_process.is_some() => "Esc process list   ↑↓ / j k scroll   r recheck exact ancestry\nSequential graph reads are not an atomic snapshot or liveness proof.   ? help   q quit",
@@ -1803,6 +1825,8 @@ pub(super) fn draw_with_limit(
     };
     let footer = if app.hunt.visible {
         app.hunt.footer()
+    } else if let Some(panel) = &app.evidence {
+        panel.footer()
     } else if app.follow_up.visible() {
         app.follow_up.footer()
     } else if app.view == View::Alerts
@@ -1858,7 +1882,10 @@ fn overview(app: &App) -> Vec<String> {
                 let mut lines = if app.error.is_some() {
                     vec!["Monitoring coverage unknown · last status is stale.".into()]
                 } else {
-                    vec![crate::coverage::summary(&report), crate::coverage::restart(&report)]
+                    vec![
+                        crate::coverage::summary(&report),
+                        crate::coverage::restart(&report),
+                    ]
                 };
                 lines.extend(super::defense::summary(app));
                 lines.push(String::new());
@@ -1901,10 +1928,12 @@ fn help() -> Vec<String> {
         "                      Enter reason, Enter review, y confirm; Esc cancels",
         "1 / 2 / 3 / 4         Overview / Alerts / Processes / Health",
         "5 / Tab               Defense / cycle views",
+        "Defense f             File quarantine, restoration and recovery review",
         "? / F1               Open or close this help",
         "Esc                   Close help; return from detail; cancel rule prompt",
         "q / Ctrl-C            Quit (q is text in input prompts)",
         "6 Hunt                Search SHA-256 (/) and manage local advisory watches",
+        "E in alert detail    Preview an encrypted evidence package, then s to save",
         "b / B in Alerts       Bookmark open detail / browse private follow-ups",
         "In follow-ups         Enter resumes, l reviews receipt links, d then y removes",
         "                      Notes stay on this machine. Evidence still expires.",
@@ -2096,12 +2125,17 @@ fn same_process_counts(rows: &[RecentAlertSummary]) -> HashMap<ProcessKey<'_>, u
 
 fn detail(app: &App) -> Vec<String> {
     let Some(response) = &app.detail else {
-        if let Some(book)=&app.follow_up.resumed {
-            return vec![format!("Saved follow-up · {} · {}",book.rule_id,book.alert_id),
-                format!("Handoff · {}",book.note),
-                if app.error.is_some(){"Original finding unavailable. Check agent status and local alert retention. A bookmark cannot restore expired evidence.".into()}
-                else{"Verifying the original finding…".into()},
-                "Esc returns to follow-ups.".into()];
+        if let Some(book) = &app.follow_up.resumed {
+            return vec![
+                format!("Saved follow-up · {} · {}", book.rule_id, book.alert_id),
+                format!("Handoff · {}", book.note),
+                if app.error.is_some() {
+                    "Original finding unavailable. Check agent status and local alert retention. A bookmark cannot restore expired evidence.".into()
+                } else {
+                    "Verifying the original finding…".into()
+                },
+                "Esc returns to follow-ups.".into(),
+            ];
         }
         return vec![
             "Full detail pending or unavailable. Esc returns to summaries.".to_owned(),
@@ -2112,9 +2146,17 @@ fn detail(app: &App) -> Vec<String> {
         detail_lines_with_ids(response, app.show_evidence_ids),
         app.detail_section,
     );
-    if let Some(book)=&app.follow_up.resumed {
-        lines.insert(0,format!("Local follow-up · {} receipt links · B then l to review",book.links.len()));
-        if !book.note.is_empty(){lines.insert(1,format!("Handoff · {}",book.note));}
+    if let Some(book) = &app.follow_up.resumed {
+        lines.insert(
+            0,
+            format!(
+                "Local follow-up · {} receipt links · B then l to review",
+                book.links.len()
+            ),
+        );
+        if !book.note.is_empty() {
+            lines.insert(1, format!("Handoff · {}", book.note));
+        }
     }
     if matches!(
         app.detail_section,
@@ -2876,7 +2918,10 @@ pub(super) fn alert_page_capacity(terminal_area: Rect) -> u16 {
 fn stored_findings_available(app: &App) -> bool {
     matches!(app.source, super::model::AlertSource::Summaries)
         && app.alerts.as_ref().is_some_and(|page| page.rows.is_empty())
-        && app.status.as_ref().is_some_and(|s| s.local_alert_store.active && s.local_alert_store.records_retained > 0)
+        && app
+            .status
+            .as_ref()
+            .is_some_and(|s| s.local_alert_store.active && s.local_alert_store.records_retained > 0)
 }
 
 fn alerts(frame: &mut Frame, area: Rect, app: &App, colors: bool) {

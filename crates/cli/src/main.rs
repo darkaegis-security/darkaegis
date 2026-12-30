@@ -1,11 +1,15 @@
 //! Local control interface for the DarkAegis agent.
 
 mod args;
+mod authentication;
 mod behavior_policy;
 mod client;
-mod coverage;
+mod config_diff;
 mod console;
+mod coverage;
+mod evidence;
 mod evidence_story;
+mod follow_up;
 mod identity_context;
 mod indicators;
 mod maintenance;
@@ -15,7 +19,7 @@ mod network_isolation;
 #[cfg(target_os = "linux")]
 mod package_evidence;
 mod process_response;
-mod follow_up;
+mod quarantine;
 mod rarity_context;
 mod recording_health;
 mod runtime_approval;
@@ -46,8 +50,8 @@ use darkaegis_features::{
 };
 use darkaegis_protocol::{
     AlertDetailResponse, FaultEvidenceResponse, HostBaselineMaintenanceAction,
-    HostBaselineMaintenanceResponse, ProcessFeaturesResponse, ProcessTreePageResponse,
-    ProcessTreeResponse, StatusResponse,
+    HostBaselineMaintenanceResponse, PROTOCOL_VERSION, ProcessFeaturesResponse,
+    ProcessTreePageResponse, ProcessTreeResponse, StatusResponse,
 };
 use style::OutputStyle;
 
@@ -55,7 +59,10 @@ const LOCAL_STORE_MAIN_FILE_SCOPE: &str = "Rollback journal and filesystem overh
 
 fn config_check_json(config: &Config, source: &str) -> serde_json::Value {
     let requested = config.telemetry.enabled_modules();
-    let unmet = config.telemetry.required_sources.iter()
+    let unmet = config
+        .telemetry
+        .required_sources
+        .iter()
         .filter(|source| !requested.contains(&source.as_str()))
         .collect::<Vec<_>>();
     let mut result = serde_json::json!({
@@ -215,7 +222,9 @@ fn execute(command: Command, style: OutputStyle) -> Result<(), String> {
             println!("{}Usage:{}{}", style.heading(), style.reset(), usage);
         }
         Command::Version { json: true } => {
-            println!("{{\n  \"component\": \"dactl\",\n  \"version\": \"{VERSION}\"\n}}");
+            println!(
+                "{{\n  \"component\": \"dactl\",\n  \"version\": \"{VERSION}\",\n  \"protocol_version\": {PROTOCOL_VERSION}\n}}"
+            );
         }
         Command::Version { json: false } => println!(
             "{}dactl{} {}{VERSION}{}",
@@ -224,7 +233,11 @@ fn execute(command: Command, style: OutputStyle) -> Result<(), String> {
             style.success(),
             style.reset()
         ),
-        Command::Coverage { socket_path, json, verify_process } => {
+        Command::Coverage {
+            socket_path,
+            json,
+            verify_process,
+        } => {
             coverage::run(&socket_path, json, verify_process)?;
         }
         Command::Status { socket_path, json } => {
@@ -242,10 +255,17 @@ fn execute(command: Command, style: OutputStyle) -> Result<(), String> {
         }
         Command::Digest { watch, arguments } => indicators::run(watch, arguments)?,
         Command::FollowUp { arguments } => follow_up::run(arguments)?,
+        Command::Evidence { arguments } => evidence::run(arguments)?,
         Command::Response { arguments } => process_response::run(arguments)?,
+        Command::Authentication { arguments } => authentication::run(arguments)?,
+        Command::Quarantine { arguments } => quarantine::run(arguments)?,
         Command::Isolation { arguments } => network_isolation::run(arguments)?,
-        Command::RequireFileWrite {unit,path,socket_path} => {
-            client::require_file_write(&socket_path,&unit,&path)?;
+        Command::RequireFileWrite {
+            unit,
+            path,
+            socket_path,
+        } => {
+            client::require_file_write(&socket_path, &unit, &path)?;
         }
         Command::Protection { socket_path, json } => {
             let protection = client::query_protection(&socket_path)?;
@@ -264,7 +284,9 @@ fn execute(command: Command, style: OutputStyle) -> Result<(), String> {
                     protection.active
                 );
                 if let Some(w) = &protection.file_write {
-                    for line in behavior_policy::file_write_lines(w) { println!("{line}"); }
+                    for line in behavior_policy::file_write_lines(w) {
+                        println!("{line}");
+                    }
                 }
                 println!("Policy version: {}", protection.policy_version);
                 if let Some(label) = &protection.policy_label {
@@ -349,6 +371,11 @@ fn execute(command: Command, style: OutputStyle) -> Result<(), String> {
                 }
             }
         }
+        Command::ConfigDiff {
+            current,
+            candidate,
+            json,
+        } => config_diff::run(&current, &candidate, json)?,
         Command::ConfigCheck { config_path, json } => {
             let loaded = Config::load(config_path.as_deref()).map_err(|error| error.to_string())?;
             let local_store = &loaded.config.local_alert_store;
@@ -384,21 +411,36 @@ fn execute(command: Command, style: OutputStyle) -> Result<(), String> {
                 }
                 let cfg = &loaded.config;
                 let on = |enabled| if enabled { "on" } else { "off" };
-                println!("Process arguments {} · summary checkpoints {} · full alerts {} · activity {}",
-                    on(cfg.telemetry.process_arguments.enabled), on(cfg.alert_history.state_path.is_some()),
-                    on(local_store.enabled), on(cfg.event_history.enabled));
+                println!(
+                    "Process arguments {} · summary checkpoints {} · full alerts {} · activity {}",
+                    on(cfg.telemetry.process_arguments.enabled),
+                    on(cfg.alert_history.state_path.is_some()),
+                    on(local_store.enabled),
+                    on(cfg.event_history.enabled)
+                );
                 if cfg.event_history.enabled {
-                    println!("Activity limit · up to {} hours or {} bytes, whichever comes first",
-                        cfg.event_history.retention_hours, cfg.event_history.max_bytes);
+                    println!(
+                        "Activity limit · up to {} hours or {} bytes, whichever comes first",
+                        cfg.event_history.retention_hours, cfg.event_history.max_bytes
+                    );
                 }
                 let policy = &cfg.prevention;
-                println!("Configured modes · execution {:?} · file writes {:?} · behavior {:?} · isolation control {}",
-                    policy.execution.mode, policy.file_write.mode, policy.behavior_response.mode,
-                    on(policy.network_isolation.enabled));
+                println!(
+                    "Configured modes · execution {:?} · file writes {:?} · behavior {:?} · isolation control {}",
+                    policy.execution.mode,
+                    policy.file_write.mode,
+                    policy.behavior_response.mode,
+                    on(policy.network_isolation.enabled)
+                );
                 for (name, profile) in &policy.workload_profiles {
-                    println!("Service policy {name} · behavior {:?}", profile.behavior_response.mode);
+                    println!(
+                        "Service policy {name} · behavior {:?}",
+                        profile.behavior_response.mode
+                    );
                 }
-                println!("File preview only. Check live monitoring with dactl coverage and current response mode with dactl protection.");
+                println!(
+                    "File preview only. Check live monitoring with dactl coverage and current response mode with dactl protection."
+                );
                 if local_store.enabled {
                     println!(
                         "{}Local alert storage limit:{} {} bytes (SQLite main file only). {}",
@@ -1087,7 +1129,11 @@ fn write_human_status(
             style.reset()
         )?;
         let report = darkaegis_protocol::coverage::CoverageReport::from_status(status);
-        writeln!(output, "{} · dactl coverage for details", coverage::summary(&report))?;
+        writeln!(
+            output,
+            "{} · dactl coverage for details",
+            coverage::summary(&report)
+        )?;
         writeln!(output, "{}", coverage::restart(&report))?;
         writeln!(
             output,
@@ -1119,6 +1165,11 @@ fn write_human_status(
         )?;
 
         let identity = &status.identity_context;
+        writeln!(
+            output,
+            "{}",
+            authentication::health(&identity.authentication)
+        )?;
         writeln!(
             output,
             "User/group context: configured {} | active {} | names {} | snapshots {} | observed {} | queue omissions {} | unavailable snapshots {} | rate limited {}",

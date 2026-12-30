@@ -188,6 +188,7 @@ struct RuntimeStatus {
     protection: Arc<ProtectionController>,
     started_at: Instant,
     config_source: String,
+    config_file_sha256: Option<String>,
     telemetry_modules: Vec<String>,
     required_sources: Vec<darkaegis_events::MonitoringSource>,
     canonical_exec_coverage: CanonicalExecCoverageStatus,
@@ -229,6 +230,7 @@ struct RuntimeStatus {
     filesystem: FilesystemTelemetryStatus,
     input_access_health: Mutex<darkaegis_protocol::InputAccessTelemetryStatus>,
     identity_context: crate::identity_context::Runtime,
+    authentication: crate::authentication::Runtime,
     interpreter_health: Mutex<darkaegis_protocol::InterpreterEvidenceStatus>,
     interpreter_runtime: Mutex<Option<crate::interpreter_evidence::Runtime>>,
     persistence_health: Mutex<darkaegis_protocol::PersistenceEvidenceStatus>,
@@ -1522,7 +1524,11 @@ impl RuntimeStatus {
                 }
             }),
             persistence_evidence: persistence_lifecycle::snapshot(&self.persistence_health),
-            identity_context: self.identity_context.status(),
+            identity_context: {
+                let mut state = self.identity_context.status();
+                state.authentication = self.authentication.status();
+                state
+            },
             interpreter_evidence: self
                 .interpreter_health
                 .lock()
@@ -1561,6 +1567,7 @@ impl RuntimeStatus {
             pid: std::process::id(),
             uptime_seconds: self.started_at.elapsed().as_secs(),
             config_source: self.config_source.clone(),
+            config_file_sha256: self.config_file_sha256.clone(),
             telemetry_modules: self.telemetry_modules.clone(),
             required_sources: self.required_sources.clone(),
             interrupted_sources,
@@ -3399,12 +3406,11 @@ pub(crate) async fn run(loaded: LoadedConfig) -> Result<(), String> {
     let mut filesystem_telemetry = None;
     let mut input_access_telemetry = None;
     let mut input_access_health = configured_input_access_status(&filesystem_config);
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map_err(|e| e.to_string())?.trim().to_owned();
+    let authentication = crate::authentication::Runtime::start(&loaded.source.to_string(), boot.clone());
     let (identity_context, identity_context_receiver) = crate::identity_context::Runtime::start(
-        &loaded.config.telemetry.identity_context,
-        fs::read_to_string("/proc/sys/kernel/random/boot_id")
-            .map_err(|e| e.to_string())?
-            .trim()
-            .to_owned(),
+        &loaded.config.telemetry.identity_context, boot, authentication.status().enabled,
     )?;
     let interpreter_config = &loaded.config.telemetry.interpreter_evidence;
     let mut interpreter_health = darkaegis_protocol::InterpreterEvidenceStatus {
@@ -3903,6 +3909,7 @@ pub(crate) async fn run(loaded: LoadedConfig) -> Result<(), String> {
         protection: Arc::clone(&protection),
         started_at: Instant::now(),
         config_source: loaded.source.to_string(),
+        config_file_sha256: loaded.file_sha256.clone(),
         required_sources: loaded.config.telemetry.required_sources.clone(),
         telemetry_modules: loaded
             .config
@@ -3976,6 +3983,7 @@ pub(crate) async fn run(loaded: LoadedConfig) -> Result<(), String> {
         filesystem: configured_filesystem_status(&filesystem_config),
         input_access_health: Mutex::new(input_access_health),
         identity_context,
+        authentication,
         interpreter_health: Mutex::new(interpreter_health),
         interpreter_runtime: Mutex::new(interpreter_runtime),
         persistence_runtime: Mutex::new(persistence_runtime),
@@ -6755,6 +6763,26 @@ async fn handle_client(
                         Ok(Err(reason))=>Response::Error(ErrorResponse{code:"behavior_mode_refused".into(),message:format!("Behavior mode change refused: {reason}")}),
                         _=>Response::Error(ErrorResponse{code:"behavior_mode_refused".into(),message:"Behavior mode change refused; refresh policy status and check the local decision store.".into()}),
                     }
+            }
+            Ok(Request::Quarantine { request }) => {
+                let uid = credentials.uid();
+                match tokio::task::spawn_blocking(move || crate::quarantine::execute(request, uid)).await {
+                    Ok(Ok(report)) => Response::Quarantine(Box::new(report)),
+                    Ok(Err(message)) => Response::Error(ErrorResponse { code: "quarantine_refused".into(), message }),
+                    Err(_) => Response::Error(ErrorResponse {
+                        code: "quarantine_unknown".into(),
+                        message: "Check the quarantine catalog before retrying.".into(),
+                    }),
+                }
+            }
+            Ok(Request::Authentication { after, session }) => {
+                match status.authentication.page(after, session.as_ref()) {
+                    Some(page) => Response::Authentication(Box::new(page)),
+                    None => Response::Error(ErrorResponse {
+                        code: "authentication_unavailable".into(),
+                        message: "Check the requested login session or sequence.".into(),
+                    }),
+                }
             }
             Ok(Request::IdentityContext { process }) => {
                 if process.pid == 0

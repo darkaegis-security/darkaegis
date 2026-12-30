@@ -31,7 +31,7 @@ fn fingerprint<T: Serialize>(value: &T) -> Result<String> {
 fn valid_digest(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
-fn id(value: &str) -> bool {
+pub(crate) fn id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && value
@@ -182,6 +182,8 @@ impl Bookmark {
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct Candidate {
     pub reference: Reference,
+    #[serde(skip)]
+    pub projected: Option<darkaegis_evidence::Record>,
     pub action: String,
     pub actor_uid: u32,
     pub outcome: String,
@@ -246,6 +248,30 @@ impl Receipts {
         Ok(c)
     }
     pub fn read(socket: &Path, alert: &SecurityAlert, only: Option<&Kind>) -> Result<Self> {
+        Self::read_for_export(socket, alert, only, None)
+    }
+
+    pub(crate) fn read_for_export(
+        socket: &Path,
+        alert: &SecurityAlert,
+        only: Option<&Kind>,
+        options: Option<darkaegis_evidence::Disclosure>,
+    ) -> Result<Self> {
+        fn project(
+            value: &impl Serialize,
+            id: &str,
+            kind: &str,
+            at: u64,
+            options: Option<darkaegis_evidence::Disclosure>,
+        ) -> Result<Option<darkaegis_evidence::Record>> {
+            let Some(d) = options else { return Ok(None) };
+            let source =
+                serde_json::to_value(value).map_err(|_| "Cannot project local receipt.")?;
+            let mut record =
+                darkaegis_evidence::Record::new("response_history", kind, id, "local", Some(at));
+            darkaegis_evidence::response(&mut record, &source, d);
+            Ok(Some(record))
+        }
         let mut receipts = Self::default();
         let Some(boot) = source_event_boot_session_id(&alert.event_id) else {
             receipts.gaps.push(
@@ -276,6 +302,13 @@ impl Receipts {
                                 ))?,
                             };
                             receipts.accept(Candidate {
+                                projected: project(
+                                    &row,
+                                    &reference.request_id,
+                                    "process_response",
+                                    row.updated_unix_ms,
+                                    options,
+                                )?,
                                 reference,
                                 actor_uid: row.actor_uid,
                                 action: format!("{:?}", row.request.action),
@@ -312,6 +345,13 @@ impl Receipts {
                             ))?,
                         };
                         receipts.accept(Candidate {
+                            projected: project(
+                                &row,
+                                &reference.request_id,
+                                "network_response",
+                                row.updated_unix_ms,
+                                options,
+                            )?,
                             reference,
                             actor_uid: row.actor_uid,
                             action: format!("{:?}", row.request.action),

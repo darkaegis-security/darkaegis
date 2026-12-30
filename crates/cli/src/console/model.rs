@@ -244,6 +244,7 @@ pub(super) enum ReadQuery {
     Detail(String),
     Digest(Option<darkaegis_protocol::DigestQuery>),
     FollowUpReceipts(crate::follow_up::Bookmark),
+    Evidence(crate::follow_up::Bookmark, crate::evidence::Options),
     FaultEvidence {
         alert_id: String,
         event_id: String,
@@ -341,6 +342,7 @@ pub(super) enum Data {
     Detail(Box<AlertDetailResponse>, Vec<String>),
     Digest(Result<super::indicators::ResultSet, String>),
     FollowUpReceipts(Result<crate::follow_up::Receipts, String>),
+    Evidence(Box<Result<darkaegis_evidence::Snapshot, String>>),
     FaultEvidence(Box<FaultEvidenceResponse>),
     Processes(Box<ProcessTreePageResponse>),
     Features(Box<ProcessFeaturesResponse>),
@@ -349,6 +351,7 @@ pub(super) enum Data {
 }
 
 pub(super) struct ActivitySnapshot {
+    pub authentication: Vec<String>,
     pub identity_context: Result<darkaegis_protocol::IdentityContextResponse, String>,
     pub interpreter_activities: Vec<darkaegis_events::InterpreterActivityEvent>,
     pub file_mutations: Vec<darkaegis_events::FileMutationEvent>,
@@ -787,6 +790,9 @@ pub(super) fn query_cancellable(
             }))
         }
         ReadQuery::Digest(q) => Ok(Data::Digest(super::indicators::load(socket, q.as_ref()))),
+        ReadQuery::Evidence(book, options) => Ok(Data::Evidence(Box::new(
+            crate::evidence::capture_verified(socket, &book.alert_id, *options, Some(book)),
+        ))),
         ReadQuery::FollowUpReceipts(book) => Ok(Data::FollowUpReceipts(
             super::follow_up::receipts(socket, book),
         )),
@@ -972,7 +978,12 @@ pub(super) fn query_cancellable(
             } else {
                 Err("Historical ancestry is not retained locally.".into())
             };
+            let authentication = identity_context
+                .as_ref()
+                .map(|r| crate::authentication::for_process(socket, r))
+                .unwrap_or_default();
             Ok(Data::Activity(Box::new(ActivitySnapshot {
+                authentication,
                 identity_context,
                 interpreter_activities,
                 file_mutations,
@@ -992,6 +1003,7 @@ pub(super) fn query_cancellable(
 pub(super) struct App {
     pub hunt: super::indicators::Panel,
     pub follow_up: super::follow_up::Panel,
+    pub evidence: Option<super::evidence::Panel>,
     pub defense_checked: Option<Instant>,
     pub defense_responses: Option<darkaegis_protocol::ProcessResponse>,
     pub defense_error: Option<String>,
@@ -1090,6 +1102,7 @@ impl App {
         Self {
             hunt: super::indicators::Panel::default(),
             follow_up: super::follow_up::Panel::default(),
+            evidence: None,
             defense_checked: None,
             defense_responses: None,
             defense_error: None,
@@ -1178,6 +1191,9 @@ impl App {
     pub fn query(&self) -> ReadQuery {
         if self.hunt.visible {
             return ReadQuery::Digest(self.hunt.query.clone());
+        }
+        if let Some(p) = &self.evidence {
+            return ReadQuery::Evidence(p.book.clone(), p.options);
         }
         if let Some(book) = self.follow_up.pending() {
             return ReadQuery::FollowUpReceipts(book);
@@ -1268,7 +1284,7 @@ impl App {
 
     /// An ancestry view is an explicit, sequential read, not a poll loop.
     pub fn auto_refresh(&self) -> bool {
-        if self.hunt.visible || self.follow_up.visible() {
+        if self.hunt.visible || self.follow_up.visible() || self.evidence.is_some() {
             return false;
         }
         self.activity_process.is_none()
@@ -1304,7 +1320,8 @@ impl App {
                 }
             }
             Err(error) => {
-                if self.follow_up.resumed.is_some() && matches!(self.query(), ReadQuery::Detail(_)) {
+                if self.follow_up.resumed.is_some() && matches!(self.query(), ReadQuery::Detail(_))
+                {
                     self.detail = None;
                     self.package_evidence_lines.clear();
                 }
@@ -1394,13 +1411,18 @@ impl App {
                 }
             }
             Ok(Data::Digest(result)) => self.hunt.received(result),
+            Ok(Data::Evidence(result)) => {
+                if let Some(p) = &mut self.evidence {
+                    p.receive(*result);
+                }
+            }
             Ok(Data::FollowUpReceipts(result)) => self.follow_up.received(result),
             Ok(Data::Detail(value, lines)) => {
-                if let Some(book)=&self.follow_up.resumed {
-                    if let Err(error)=book.verify(&value.alert) {
-                        self.detail=None;
+                if let Some(book) = &self.follow_up.resumed {
+                    if let Err(error) = book.verify(&value.alert) {
+                        self.detail = None;
                         self.package_evidence_lines.clear();
-                        self.error=Some(error);
+                        self.error = Some(error);
                         return;
                     }
                 }
@@ -1677,8 +1699,13 @@ impl App {
     }
 
     pub(super) fn changed(&mut self) {
-        if self.follow_up.resumed.as_ref().is_some_and(|b|Some(&b.alert_id)!=self.detail_id.as_ref()) {
-            self.follow_up.resumed=None;
+        if self
+            .follow_up
+            .resumed
+            .as_ref()
+            .is_some_and(|b| Some(&b.alert_id) != self.detail_id.as_ref())
+        {
+            self.follow_up.resumed = None;
         }
         self.revision = self.revision.wrapping_add(1);
         self.error = None;
@@ -1733,7 +1760,12 @@ impl App {
         if self.hunt.visible {
             return super::indicators::key(self, key);
         }
-        if let Some(quit)=super::follow_up::key(self,key){return quit;}
+        if let Some(quit) = super::evidence::key(self, key) {
+            return quit;
+        }
+        if let Some(quit) = super::follow_up::key(self, key) {
+            return quit;
+        }
         if self.isolation_duration.is_some() || self.isolation_reason.is_some() {
             if key.kind != KeyEventKind::Press {
                 return false;

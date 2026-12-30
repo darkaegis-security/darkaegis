@@ -1,6 +1,6 @@
 # Administer darkaegis-agent
 
-`darkaegis-agent` observes the Linux host, evaluates detection rules and serves findings to `dactl` over a local Unix socket. The evaluation package starts with telemetry, durable event history and execution enforcement off. You can decide what evidence the host should collect before starting an investigation. [Build and install on Debian or Ubuntu](../README.md#build-and-install-on-debian-or-ubuntu)
+`darkaegis-agent` observes the Linux host, evaluates detection rules and serves findings to `dactl` over a local Unix socket. The evaluation package starts with telemetry, durable event history and execution enforcement off. You can decide what evidence the host should collect before starting an investigation. [Build and install on Debian or Ubuntu](../README.md#build-and-install-on-debian-or-ubuntu) · [Fedora or RHEL](fedora-rhel.md)
 
 ## Start the service and verify access
 
@@ -15,6 +15,23 @@ sudo dactl status
 The first command parses and validates the file, even with the daemon stopped. A successful status query confirms that the agent answered on its socket, normally `/run/darkaegis/agent.sock`. Access is restricted to the daemon owner or root. Use `sudo dactl` with the packaged service.
 
 To identify the installed daemon build, run `darkaegis-agent --version`. Its foreground invocation is `darkaegis-agent --config PATH`. On a packaged host, manage the existing instance with systemd so one daemon owns the configured socket.
+
+## Compare settings before changing a running host
+
+Keep a protected copy of the last working configuration. Run
+`sudo dactl config diff /etc/darkaegis/darkaegis.toml /root/candidate.toml`
+to validate both files offline and list changed setting names. Add
+`--json` for automation. Values, paths used as map keys and approval
+digests stay out of the output. A difference in comments alone is ignored.
+Use `dactl config check --config PATH` for validation errors. Install a
+reviewed replacement atomically, preserving ownership and permissions.
+Restart the service and verify `sudo dactl status`, `sudo dactl coverage`
+and `sudo dactl protection`. If the new settings fail, restore the protected
+copy and repeat those checks. Verify any separately saved mode overrides.
+
+[SSH and sudo history](authentication.md) is opt-in. The
+[file quarantine guide](file-quarantine.md) describes local directory
+restrictions and recovery.
 
 ## Choose what to collect
 
@@ -115,7 +132,7 @@ File-response policies that use exact process identity require the kernel to rep
 | Symptom | What to check |
 | --- | --- |
 | Cannot connect or permission denied | Run `systemctl is-active darkaegis-agent`, then `sudo dactl status`. If you configured a different socket, pass its path with `--socket`. |
-| The agent is inactive after maintenance | Check `sudo journalctl -u darkaegis-agent -b`. The packaged service uses `Restart=on-failure`. An exit caused by `SIGHUP` can leave it stopped. If the stop was unintentional, run `sudo systemctl start darkaegis-agent` and `sudo dactl coverage`. Activity during the outage may be missing. |
+| The agent is inactive after maintenance | Check `sudo journalctl -u darkaegis-agent -b`. The current unit restarts after a failure or an unexpected `SIGHUP`. RC4 can remain stopped after a hangup. A deliberate stop still leaves the service stopped. If the stop was unintentional, run `sudo systemctl start darkaegis-agent` and `sudo dactl coverage`. Activity during the outage may be missing. |
 | The service fails after an edit | Re-run the check on the exact file used by systemd. Inspect `sudo journalctl -u darkaegis-agent -b -n 50` for startup errors. |
 | The service runs but a collector is unavailable | In **Health**, check the individual collector and its reported error. Check the configured object path and the service journal for kernel attachment errors. |
 | A stored alert opens but activity is missing | Check whether the relevant collector and event history were active at the time, the retention window, and any reported losses. Enabling storage later cannot recover earlier events. |

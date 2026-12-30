@@ -1,0 +1,96 @@
+{
+  "event_type": "identity_context",
+  "event": {
+    "schema_version": 5,
+    "event_id": "identity:boot-identity:500:42:1:1",
+    "timestamp": {
+      "observed_unix_ns": 500,
+      "source_monotonic_ns": null
+    },
+    "host": {
+      "operating_system": "linux",
+      "host_id": null,
+      "boot_session_id": "boot-identity"
+    },
+    "process": {
+      "pid": 42,
+      "start_time_monotonic_ns": "100",
+      "generation_domain": "linux_task_birth_monotonic_ns_v1"
+    },
+    "source_event_id": "exec:boot-identity:200:42:42",
+    "source_timestamp": {
+      "observed_unix_ns": 200,
+      "source_monotonic_ns": "200"
+    },
+    "subject_role": "subject",
+    "event_credentials": [
+      {
+        "role": "execution",
+        "uid": 1000,
+        "gid": 1000,
+        "effective_uid": null,
+        "effective_gid": null
+      }
+    ],
+    "snapshot": {
+      "observed_unix_ns": 300,
+      "execution_epoch": "3",
+      "uids": {
+        "real": 1000,
+        "effective": 0,
+        "saved": 0,
+        "filesystem": 0
+      },
+      "gids": {
+        "real": 1000,
+        "effective": 0,
+        "saved": 0,
+        "filesystem": 0
+      },
+      "supplementary_gids": [
+        1000,
+        27
+      ],
+      "supplementary_gids_truncated": false,
+      "login_uid": 1000,
+      "login_uid_readable": true,
+      "session_id": 9,
+      "session_id_readable": true,
+      "user_namespace": "1001"
+    },
+    "snapshot_status": "live_verified",
+    "names_observed_unix_ns": 300,
+    "names": [
+      {
+        "kind": "user",
+        "id": 1000,
+        "name": "example-operator",
+        "status": "resolved"
+      },
+      {
+        "kind": "user",
+        "id": 0,
+        "name": "root",
+        "status": "resolved"
+      },
+      {
+        "kind": "group",
+        "id": 1000,
+        "name": "staff",
+        "status": "resolved"
+      },
+      {
+        "kind": "group",
+        "id": 0,
+        "name": "root",
+        "status": "resolved"
+      },
+      {
+        "kind": "group",
+        "id": 27,
+        "name": "sudo",
+        "status": "resolved"
+      }
+    ]
+  }
+}

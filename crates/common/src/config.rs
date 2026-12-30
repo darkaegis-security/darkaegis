@@ -1222,6 +1222,7 @@ impl Config {
                 Ok(LoadedConfig {
                     config,
                     source: ConfigSource::BuiltInDefaults,
+                    file_sha256: None,
                 })
             }
             Err(source) => Err(ConfigError::Read {
@@ -1666,7 +1667,9 @@ impl Config {
             message: error.to_string(),
         })?;
         config.validate()?;
-        Ok(LoadedConfig { config, source })
+        use sha2::{Digest, Sha256};
+        let file_sha256 = Some(Sha256::digest(contents.as_bytes()).iter().map(|b| format!("{b:02x}")).collect());
+        Ok(LoadedConfig { config, source, file_sha256 })
     }
 }
 
@@ -3148,6 +3151,8 @@ pub struct LoadedConfig {
     pub config: Config,
     /// Origin reported in status and startup logs.
     pub source: ConfigSource,
+    /// Digest of the original configuration file, when present.
+    pub file_sha256: Option<String>,
 }
 
 /// Origin of the active configuration.
