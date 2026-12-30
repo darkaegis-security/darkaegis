@@ -4,6 +4,10 @@
 
 `dactl` is the agent's command-line tool and terminal console. Use it to read the evidence behind a finding, trace process ancestry, or review execution prevention decisions. The Defense view distinguishes files that **would have been blocked** in audit mode from executions the agent **actually blocked** in enforce mode.
 
+[![dactl Alerts view with a medium-severity finding selected and its file path, process ID, and detection rationale visible in the preview](guides/images/dactl-alerts.png)](guides/images/dactl-alerts.png)
+
+*In this example, running a harmless copy of `true` from `/tmp` triggered **Execution from temporary path**. Four labeled self-tests show the other severity levels.*
+
 **[Download and install RC5](#choose-an-installation)** · [DEB](https://github.com/darkaegis-security/darkaegis/releases/download/v0.0.1-eval3-rc5/darkaegis-agent-eval3-rc5-amd64.deb) · [RPM](https://github.com/darkaegis-security/darkaegis/releases/download/v0.0.1-eval3-rc5/darkaegis-agent-eval3-rc5-x86_64.rpm) · [Arch](https://github.com/darkaegis-security/darkaegis/releases/download/v0.0.1-eval3-rc5/darkaegis-agent-0.0.1eval3rc5-1-x86_64.pkg.tar.zst) · [Inspect a test alert](#inspect-a-test-alert) · [Enable process collection](#enable-local-process-collection) · [Usage and licensing](#usage-and-licensing)
 
 ## Operator guides
