@@ -1,5 +1,7 @@
 # Build and install on Fedora or Red Hat Enterprise Linux
 
+Fedora users can [download and install the prebuilt RC5 RPM](../README.md#choose-an-installation). For RHEL or a local build, follow the steps below.
+
 Use this evaluation procedure on an **x86_64 Linux host with systemd**.
 Build on the target distribution and release so the binaries match its
 system libraries. One locally built RPM installs both `darkaegis-agent`
@@ -70,7 +72,7 @@ policy before installation.
 ```sh
 (
   set -eu
-  set -- ./target/packages/darkaegis-agent-0.0.1-0.5.eval3.rc5.dev1*.x86_64.rpm
+  set -- ./target/packages/darkaegis-agent-0.0.1-0.5.eval3.rc5.1*.x86_64.rpm
   if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
     echo "Expected a single RPM. Check target/packages/." >&2
     exit 1

@@ -1,4 +1,6 @@
 /target/
 /ebpf/target/
 *.deb
+*.rpm
+*.pkg.tar.*
 __pycache__/

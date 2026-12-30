@@ -9,7 +9,7 @@
 
 Name: darkaegis-agent
 Version: 0.0.1
-Release: 0.5.eval3.rc5.dev1%{?dist}
+Release: 0.5.eval3.rc5.1%{?dist}
 Summary: Local Linux security agent and operator console
 License: LicenseRef-DarkAegis
 URL: https://darkaegis.io/edr.html

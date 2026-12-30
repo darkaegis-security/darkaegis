@@ -4,7 +4,7 @@
 
 `dactl` is the agent's command-line tool and terminal console. Use it to read the evidence behind a finding, trace process ancestry, or review execution prevention decisions. The Defense view distinguishes files that **would have been blocked** in audit mode from executions the agent **actually blocked** in enforce mode.
 
-[Debian / Ubuntu](#build-and-install-on-debian-or-ubuntu) · [Fedora / RHEL](guides/fedora-rhel.md) · [Inspect a test alert](#inspect-a-test-alert) · [Enable process collection](#enable-local-process-collection) · [Usage and licensing](#usage-and-licensing)
+**[Download and install RC5](#choose-an-installation)** · [DEB](https://github.com/darkaegis-security/darkaegis/releases/download/v0.0.1-eval3-rc5/darkaegis-agent-eval3-rc5-amd64.deb) · [RPM](https://github.com/darkaegis-security/darkaegis/releases/download/v0.0.1-eval3-rc5/darkaegis-agent-eval3-rc5-x86_64.rpm) · [Arch](https://github.com/darkaegis-security/darkaegis/releases/download/v0.0.1-eval3-rc5/darkaegis-agent-0.0.1eval3rc5-1-x86_64.pkg.tar.zst) · [Inspect a test alert](#inspect-a-test-alert) · [Enable process collection](#enable-local-process-collection) · [Usage and licensing](#usage-and-licensing)
 
 ## Operator guides
 
@@ -15,7 +15,7 @@
 - [Preserve a finding](guides/portable-evidence.md) — preview, encrypt and verify a portable evidence package.
 - [Quarantine and restore a file](guides/file-quarantine.md) — inspect a specific file, authorize a hold and verify recovery.
 
-Both package builders install the guides under `/usr/share/doc/darkaegis-agent/guides/` for offline use, including [how to bookmark a finding and resume a local investigation](guides/local-follow-up.md).
+All three packages install the guides under `/usr/share/doc/darkaegis-agent/guides/` for offline use, including [how to bookmark a finding and resume a local investigation](guides/local-follow-up.md).
 
 ## What an investigation looks like
 
@@ -30,18 +30,44 @@ A legitimate installer and an unexpected shell can both run a file from `/tmp`. 
 
 ## Choose an installation
 
-| System | Install both tools |
-| --- | --- |
-| Debian or Ubuntu, amd64 | [Build a native DEB](#build-and-install-on-debian-or-ubuntu) or use the older RC4 prerelease. |
-| Fedora or Red Hat Enterprise Linux, x86_64 | [Build a native RPM and install it with DNF](guides/fedora-rhel.md). Native qualification is pending. |
+Each package installs **both `darkaegis-agent` and `dactl`** (local protocol 123), the systemd unit, collectors, examples and offline guides. Use an x86_64 Linux host with systemd and glibc 2.39 or newer. Check with `getconf GNU_LIBC_VERSION`. A fresh installation leaves the service stopped and both collection and enforcement off.
 
-**Use the same build for the agent and CLI.** The source on `main` uses local protocol **123**. The RC4 download uses protocol 120 and predates encrypted evidence packages, file quarantine, SSH and sudo history, and `dactl config diff`. Build from source for these features.
+### 1. Download and verify
+
+Save [SHA256SUMS](https://github.com/darkaegis-security/darkaegis/releases/download/v0.0.1-eval3-rc5/SHA256SUMS) and **one** package in a new directory. Open a terminal there.
+
+| Distribution | Download | Install after verification |
+| --- | --- | --- |
+| Debian / Ubuntu | [Download DEB](https://github.com/darkaegis-security/darkaegis/releases/download/v0.0.1-eval3-rc5/darkaegis-agent-eval3-rc5-amd64.deb) | `sudo apt install ./darkaegis-agent-eval3-rc5-amd64.deb` |
+| Fedora | [Download RPM](https://github.com/darkaegis-security/darkaegis/releases/download/v0.0.1-eval3-rc5/darkaegis-agent-eval3-rc5-x86_64.rpm) | `sudo dnf install ./darkaegis-agent-eval3-rc5-x86_64.rpm` |
+| Arch Linux | [Download Arch package](https://github.com/darkaegis-security/darkaegis/releases/download/v0.0.1-eval3-rc5/darkaegis-agent-0.0.1eval3rc5-1-x86_64.pkg.tar.zst) | `sudo pacman -U ./darkaegis-agent-0.0.1eval3rc5-1-x86_64.pkg.tar.zst` |
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+Continue only if the **exact filename you downloaded** shows `OK`. Run the install command from its row above. These evaluation packages are unsigned. The checksums verify file integrity. Follow your organization's signing policy.
+
+### 2. Start the agent and open the console
+
+```sh
+sudo dactl config check --config /etc/darkaegis/darkaegis.toml
+```
+
+After the check succeeds, run the following commands.
+
+```sh
+sudo systemctl enable --now darkaegis-agent
+sudo dactl status
+sudo dactl coverage
+sudo dactl console
+```
+
+Next, [inspect a test alert](#inspect-a-test-alert), then [enable process collection](#enable-local-process-collection). If you already run a standalone build, save a copy of `/etc/darkaegis/darkaegis.toml` first. Upgrading can restart a running service. Review any package manager configuration prompts, `.pacnew` or `.rpmnew` files before merging changes.
+
+See [RC5 release notes](https://github.com/darkaegis-security/darkaegis/releases/tag/v0.0.1-eval3-rc5) for test coverage and limitations. To build from source, follow the [Debian / Ubuntu](#build-and-install-on-debian-or-ubuntu), [Fedora / RHEL](guides/fedora-rhel.md) or [Arch Linux](guides/arch.md) instructions.
 
 ## Build and install on Debian or Ubuntu
-
-**This release is for evaluation.** A fresh installation starts with telemetry and enforcement off. You can inspect a diagnostic alert immediately after starting the agent, before enabling collection.
-
-For a prebuilt package, download the [RC4 Debian package and SHA256SUMS](https://github.com/darkaegis-security/darkaegis/releases/tag/v0.0.1-eval3-rc4) into the same directory. Follow the verification and installation steps on the release page. To build from source, follow the steps below.
 
 Use an amd64 evaluation machine with systemd. To upgrade an existing standalone evaluation, install the newer package with the same APT command below. APT preserves local configuration changes and restarts a running agent. Build on the target distribution so the native binaries match its C library. Use a Clang build that supports the BPF target.
 
@@ -69,7 +95,7 @@ LLVM_PREFIX=/usr/lib/llvm-21 PATH="/usr/lib/llvm-21/bin:$PATH" cargo install bpf
 ### Install and start the agent
 
 ```sh
-sudo apt install ./target/packages/darkaegis-agent_0.0.1~eval3~rc5~dev1_amd64.deb
+sudo apt install ./target/packages/darkaegis-agent_0.0.1~eval3~rc5_amd64.deb
 sudo dactl config check --config /etc/darkaegis/darkaegis.toml
 ```
 
@@ -149,7 +175,7 @@ sudo dactl alerts history --json
 
 ## Uninstall
 
-For the RPM, follow the [Fedora and RHEL removal instructions](guides/fedora-rhel.md#troubleshooting-and-removal). On Debian and Ubuntu, stop the service and remove the package to uninstall both tools. Local evidence under `/var/lib/darkaegis` is preserved for the administrator.
+For the RPM, follow the [Fedora and RHEL removal instructions](guides/fedora-rhel.md#troubleshooting-and-removal). On Arch, follow the [Arch removal instructions](guides/arch.md#removal). On Debian and Ubuntu, stop the service and remove the package to uninstall both tools. Local evidence under `/var/lib/darkaegis` is preserved for the administrator.
 
 ```sh
 sudo systemctl disable --now darkaegis-agent

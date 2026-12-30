@@ -1,0 +1,21 @@
+# Run scripts/build-arch.sh to stage the endpoint files before makepkg.
+pkgname=darkaegis-agent
+pkgver=0.0.1eval3rc5
+pkgrel=1
+pkgdesc='Local Linux security agent and operator console'
+arch=('x86_64')
+url='https://darkaegis.io/edr.html'
+license=('LicenseRef-DarkAegis')
+depends=('glibc>=2.39' 'libgcc' 'systemd')
+backup=('etc/darkaegis/darkaegis.toml')
+install=darkaegis-agent.install
+# Stripping the collector objects can discard required BPF sections.
+options=('!strip' '!debug' '!lto')
+
+package() {
+    cp -a --no-preserve=ownership "$startdir/root/etc" "$startdir/root/usr" "$pkgdir/"
+    install -Dm644 "$pkgdir/usr/share/doc/$pkgname/LICENSE.md" \
+        "$pkgdir/usr/share/licenses/$pkgname/LICENSE.md"
+    install -Dm644 "$pkgdir/usr/share/doc/$pkgname/PERSONAL-USE-GRANT.md" \
+        "$pkgdir/usr/share/licenses/$pkgname/PERSONAL-USE-GRANT.md"
+}

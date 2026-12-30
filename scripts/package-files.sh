@@ -1,4 +1,4 @@
-# Sourced by both native package builders from the repository root.
+# Sourced by all native package builders from the repository root.
 # The caller uses strict mode and takes care of distribution-specific files.
 if [[ $(uname -m) != x86_64 ]]; then
     echo "The package requires a native x86_64 build." >&2
@@ -48,7 +48,7 @@ install -Dm 0644 packaging/systemd/darkaegis-agent.service "$tree/usr/lib/system
 install -m 0644 README.md LICENSE.md PERSONAL-USE-GRANT.md "$docs/"
 install -d "$docs/guides" "$docs/examples" "$docs/ebpf-source"
 install -m 0644 guides/darkaegis-agent.md guides/dactl.md guides/local-follow-up.md guides/digest-hunting.md \
-    guides/file-quarantine.md guides/authentication.md guides/portable-evidence.md guides/fedora-rhel.md "$docs/guides/"
+    guides/file-quarantine.md guides/authentication.md guides/portable-evidence.md guides/fedora-rhel.md guides/arch.md "$docs/guides/"
 # Only distribute the shipped examples and collector sources. Local configs,
 # editor backups and files added to these directories stay out of the package.
 install -m 0644 packaging/examples/{local-alert-store,local-metadata,process-only}.toml "$docs/examples/"
