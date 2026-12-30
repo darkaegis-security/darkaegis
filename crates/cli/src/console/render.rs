@@ -2967,7 +2967,7 @@ fn alerts(frame: &mut Frame, area: Rect, app: &App, colors: bool) {
                     severity_style(row.severity, colors),
                 );
                 let rule_score = Span::styled(
-                    format!(" {:>3}", row.risk_score),
+                    format!(" {:>3} ", row.risk_score),
                     Style::default().add_modifier(Modifier::BOLD),
                 );
                 let related_count = exact_process_key(row)
